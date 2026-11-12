@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use clipcrop_core::crop_math::{self as cm, SizeI};
-use clipcrop_core::export_job::{self, ExportRequest, OutputFormat};
+use clipcrop_core::export_job::{self, ExportRequest, OutputFormat, SubtitleMode};
 use clipcrop_core::ffmpeg::{self, Tools};
 use clipcrop_core::ffprobe;
 
@@ -106,6 +106,9 @@ fn mp4_export_keeps_every_audio_track_and_language() {
         format: OutputFormat::Mp4,
         gif_fps: export_job::GIF_FPS,
         gif_max_width: export_job::GIF_MAX_WIDTH,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_file: None,
+        subtitle_language: String::new(),
     };
 
     let out = export(&tools, &request);
@@ -168,6 +171,9 @@ fn mp4_export_reencodes_non_aac_audio_instead_of_failing() {
         format: OutputFormat::Mp4,
         gif_fps: export_job::GIF_FPS,
         gif_max_width: export_job::GIF_MAX_WIDTH,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_file: None,
+        subtitle_language: String::new(),
     };
 
     let out = export(&tools, &request);
@@ -200,6 +206,9 @@ fn gif_export_is_a_valid_animation_without_audio() {
         format: OutputFormat::Gif,
         gif_fps: export_job::GIF_FPS,
         gif_max_width: export_job::GIF_MAX_WIDTH,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_file: None,
+        subtitle_language: String::new(),
     };
 
     let out = export(&tools, &request);
@@ -247,6 +256,9 @@ fn gif_export_never_upscales_a_small_crop() {
         format: OutputFormat::Gif,
         gif_fps: 10,
         gif_max_width: export_job::GIF_MAX_WIDTH,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_file: None,
+        subtitle_language: String::new(),
     };
 
     let out = export(&tools, &request);

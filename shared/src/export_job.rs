@@ -15,6 +15,19 @@ pub enum OutputFormat {
     Gif,
 }
 
+/// How subtitles reach the output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleMode {
+    /// No subtitles.
+    #[default]
+    None,
+    /// A soft track inside the MP4: toggleable in the player.
+    Embed,
+    /// Drawn into the picture, the way short-form video does it.
+    Burn,
+}
+
 impl OutputFormat {
     pub fn extension(self) -> &'static str {
         match self {
@@ -48,6 +61,15 @@ pub struct ExportRequest {
     pub format: OutputFormat,
     pub gif_fps: u32,
     pub gif_max_width: i32,
+    /// Subtitles: none, a soft track, or burned into the picture.
+    #[serde(default)]
+    pub subtitle_mode: SubtitleMode,
+    /// Subtitle file to use (SRT for embed, ASS for burn).
+    #[serde(default)]
+    pub subtitle_file: Option<String>,
+    /// ISO 639-2 code written on the embedded track.
+    #[serde(default)]
+    pub subtitle_language: String,
 }
 
 impl ExportRequest {
@@ -87,6 +109,18 @@ fn num(v: f64) -> String {
     if s.is_empty() { "0".into() } else { s }
 }
 
+/// Escapes a path for use inside an ffmpeg filter argument.
+///
+/// Measured on this build: only the quoted form with an escaped drive colon works on Windows.
+/// `subtitles=C\:/a.ass` and `subtitles='C:/a.ass'` both fail, `subtitles='C\:/a.ass'` succeeds.
+pub fn escape_filter_path(path: &str) -> String {
+    let inner = path
+        .replace('\\', "/")
+        .replace('\'', "\\'")
+        .replace(':', "\\:");
+    format!("'{inner}'")
+}
+
 /// Returns the video filter chain, or None when neither a crop nor a scale is needed.
 pub fn build_filters(r: &ExportRequest) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
@@ -113,6 +147,13 @@ pub fn build_filters(r: &ExportRequest) -> Option<String> {
             "scale={}:{}:flags=lanczos",
             r.output_size.w, r.output_size.h
         ));
+    }
+
+    // Burned subtitles go after the geometry work, so the ASS positions are in output pixels.
+    if r.subtitle_mode == SubtitleMode::Burn
+        && let Some(path) = r.subtitle_file.as_ref().filter(|p| !p.trim().is_empty())
+    {
+        parts.push(format!("subtitles={}", escape_filter_path(path)));
     }
 
     if parts.is_empty() {
@@ -203,12 +244,24 @@ fn build_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
     args.push("-i".into());
     args.push(r.source.clone());
 
+    // A soft subtitle track is a second input; burned subtitles go through the filter chain.
+    let embed_subs = r.subtitle_mode == SubtitleMode::Embed
+        && r.subtitle_file.as_ref().is_some_and(|p| !p.trim().is_empty());
+    if embed_subs {
+        args.push("-i".into());
+        args.push(r.subtitle_file.clone().unwrap_or_default());
+    }
+
     // Video: exactly one track. Audio: every track, never dropped.
     args.push("-map".into());
     args.push("0:v:0".into());
     for stream in &r.audio_streams {
         args.push("-map".into());
         args.push(format!("0:a:{}", stream.index));
+    }
+    if embed_subs {
+        args.push("-map".into());
+        args.push("1:0".into());
     }
 
     if let Some(filters) = build_filters(r) {
@@ -260,6 +313,16 @@ fn build_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
         if let Some(title) = &stream.title {
             args.push(format!("-metadata:s:a:{}", stream.index));
             args.push(format!("title={title}"));
+        }
+    }
+
+    // A soft track must be mov_text inside MP4; other text codecs are not portable there.
+    if embed_subs {
+        args.extend(["-c:s", "mov_text"].iter().map(|s| s.to_string()));
+        let language = r.subtitle_language.trim();
+        if !language.is_empty() {
+            args.push("-metadata:s:s:0".into());
+            args.push(format!("language={language}"));
         }
     }
 
@@ -357,6 +420,9 @@ mod tests {
             format: OutputFormat::Mp4,
             gif_fps: GIF_FPS,
             gif_max_width: GIF_MAX_WIDTH,
+            subtitle_mode: SubtitleMode::None,
+            subtitle_file: None,
+            subtitle_language: String::new(),
         }
     }
 
@@ -551,6 +617,78 @@ mod tests {
         r.crop = RectI::new(0, 0, 1920, 1080);
         r.display_size = SizeI::new(1920, 1080);
         assert!(build_gif_filters(&r).contains("scale=480:-2"));
+    }
+
+    #[test]
+    fn escape_filter_path_makes_a_windows_path_safe() {
+        assert_eq!(escape_filter_path(r"C:\videos\a.ass"), r"'C\:/videos/a.ass'");
+        assert_eq!(escape_filter_path("/tmp/a.ass"), "'/tmp/a.ass'");
+        assert_eq!(
+            escape_filter_path(r"D:\meu vídeo\b.ass"),
+            r"'D\:/meu vídeo/b.ass'"
+        );
+    }
+
+    #[test]
+    fn burn_appends_the_subtitles_filter_after_the_geometry() {
+        let mut r = request();
+        r.crop = RectI::new(0, 0, 1080, 1920);
+        r.display_size = SizeI::new(1080, 1920);
+        r.output_size = SizeI::new(1080, 1920);
+        r.subtitle_mode = SubtitleMode::Burn;
+        r.subtitle_file = Some(r"C:\videos\clip.ass".into());
+
+        let filters = build_filters(&r).expect("filters");
+        assert!(filters.contains(r"subtitles='C\:/videos/clip.ass'"), "{filters}");
+        assert!(filters.ends_with("setsar=1"));
+        assert!(!build_args(&r, "out.mp4").join(" ").contains("-c:s"));
+    }
+
+    #[test]
+    fn embed_adds_a_soft_track_with_language() {
+        let mut r = request();
+        r.subtitle_mode = SubtitleMode::Embed;
+        r.subtitle_file = Some(r"C:\videos\clip.srt".into());
+        r.subtitle_language = "por".into();
+
+        let args = build_args(&r, "out.mp4");
+        let line = args.join(" ");
+
+        assert!(line.contains(r"-i C:\videos\clip.srt"));
+        assert!(line.contains("-map 1:0"));
+        assert!(line.contains("-c:s mov_text"));
+        assert!(line.contains("-metadata:s:s:0 language=por"));
+        // The soft track must not go through the video filter chain.
+        assert!(!line.contains("subtitles="));
+    }
+
+    #[test]
+    fn no_subtitle_mode_leaves_the_command_untouched() {
+        let mut r = request();
+        r.subtitle_file = Some(r"C:\videos\clip.srt".into());
+        let line = build_args(&r, "out.mp4").join(" ");
+
+        assert!(!line.contains("-c:s"));
+        assert!(!line.contains("subtitles="));
+        assert!(!line.contains("-map 1:0"));
+    }
+
+    #[test]
+    fn burn_without_a_file_is_ignored() {
+        let mut r = request();
+        r.subtitle_mode = SubtitleMode::Burn;
+        r.subtitle_file = None;
+        assert!(build_filters(&r).is_none());
+    }
+
+    #[test]
+    fn gif_ignores_subtitles() {
+        let mut r = request();
+        r.format = OutputFormat::Gif;
+        r.subtitle_mode = SubtitleMode::Burn;
+        r.subtitle_file = Some("a.ass".into());
+        let filters = build_gif_filters(&r);
+        assert!(!filters.contains("subtitles="));
     }
 
     #[test]

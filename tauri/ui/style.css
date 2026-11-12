@@ -266,6 +266,15 @@ input.time, input.num {
 }
 input.time { width: 82px; }
 input.num { width: 62px; }
+
+select {
+  background: var(--input);
+  color: var(--text);
+  border: 1px solid #3d3d3d;
+  border-radius: 3px;
+  padding: 3px 4px;
+  font: inherit;
+}
 input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
 input::-webkit-outer-spin-button,
 input::-webkit-inner-spin-button { opacity: 1; }

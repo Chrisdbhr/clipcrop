@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use clipcrop_core::crop_math::{RectI, SizeI};
-use clipcrop_core::export_job::{self, ExportRequest};
+use clipcrop_core::export_job::{self, ExportRequest, SubtitleMode};
 use clipcrop_core::ffmpeg::{self, Tools};
 use clipcrop_core::ffprobe;
 
@@ -108,6 +108,9 @@ fn export(tools: &Tools, source: &Path, force_x264: bool, has_audio: bool) -> Pa
         format: clipcrop_core::export_job::OutputFormat::Mp4,
         gif_fps: clipcrop_core::export_job::GIF_FPS,
         gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_file: None,
+        subtitle_language: String::new(),
         force_x264,
     };
 
@@ -220,6 +223,9 @@ fn cancel_leaves_no_output_and_no_part_file() {
         format: clipcrop_core::export_job::OutputFormat::Mp4,
         gif_fps: clipcrop_core::export_job::GIF_FPS,
         gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_file: None,
+        subtitle_language: String::new(),
         force_x264: true,
     };
 
@@ -323,6 +329,9 @@ fn rotation_picks_the_quadrant_the_preview_shows() {
         format: clipcrop_core::export_job::OutputFormat::Mp4,
         gif_fps: clipcrop_core::export_job::GIF_FPS,
         gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_file: None,
+        subtitle_language: String::new(),
         force_x264: true,
     };
     let destination = export_job::next_free_destination(&rotated).expect("destination");
@@ -393,6 +402,9 @@ fn odd_geometry_and_unicode_paths_still_export() {
         format: clipcrop_core::export_job::OutputFormat::Mp4,
         gif_fps: clipcrop_core::export_job::GIF_FPS,
         gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_file: None,
+        subtitle_language: String::new(),
         force_x264: true,
     };
 

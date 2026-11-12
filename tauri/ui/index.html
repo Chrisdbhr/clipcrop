@@ -22,6 +22,7 @@
       <button id="btnShell" title="Adiciona/remove &quot;Editar com ClipCrop&quot; no botão direito">Menu do Windows</button>
       <button id="btnSave" title="Exporta a seleção recortada em MP4 (H.264 + AAC, todas as faixas de áudio)" disabled>Salvar</button>
       <button id="btnSaveGif" title="Exporta a seleção recortada como GIF animado (sem áudio)" disabled>Salvar GIF</button>
+      <button id="btnTranscribe" title="Transcreve a seleção com faster-whisper" disabled>Transcrever</button>
       <button id="btnCancel" class="danger" hidden>Cancelar</button>
       <span id="encoder" class="muted">…</span>
     </div>
@@ -69,6 +70,14 @@
       <span class="muted">Saída <b id="lblOutput">—</b></span>
       <label class="check" title="Copia o áudio quando já é AAC (sem recodificar)">
         <input type="checkbox" id="chkCopyAudio"> Copiar áudio
+      </label>
+      <label title="Legenda: embutida vira uma faixa do MP4; queimada é desenhada no vídeo (estilo TikTok em vídeo vertical)">
+        Legenda
+        <select id="subtitleMode">
+          <option value="none">nenhuma</option>
+          <option value="embed">embutida</option>
+          <option value="burn">queimada</option>
+        </select>
       </label>
     </div>
 

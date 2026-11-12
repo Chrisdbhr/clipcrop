@@ -32,6 +32,20 @@ Every push to `main` runs the tests, works out the next version from the commit 
 
 The badge at the top is updated by the same job. Pull requests run the tests only.
 
+## Subtitles
+
+The **Transcrever** button lights up when the app finds faster-whisper. It transcribes the current selection and writes `<name>_clip.srt` and `<name>_clip.ass` beside the source.
+
+Lookup order: `whisper.json` next to the executable (or in `%APPDATA%\ClipCrop`), then `CLIPCROP_WHISPER_PYTHON`, `CLIPCROP_WHISPER_MODEL` and `CLIPCROP_WHISPER_LANGUAGE`, then `python` on PATH. A config file looks like this:
+
+```json
+{ "python": "C:\\path\\.venv\\Scripts\\python.exe", "model": "medium", "language": "pt" }
+```
+
+The **Legenda** selector decides how the text reaches the video: `embutida` adds a soft `mov_text` track you can turn off in the player, `queimada` draws it into the picture.
+
+Burned captions follow the TikTok safe zone on vertical video. The block sits at 62% of the height, which clears the 130 px top bar and the 484 px bottom UI of a 1080x1920 frame, with 8% side margins and at most 3 words per caption. Horizontal video gets a normal lower third instead.
+
 ## Requirements
 
 - ffmpeg and ffprobe on PATH.

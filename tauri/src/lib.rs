@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use clipcrop_core::crop_math as cm;
-use clipcrop_core::export_job::{self, ExportRequest, OutputFormat};
+use clipcrop_core::export_job::{self, ExportRequest, OutputFormat, SubtitleMode};
 use clipcrop_core::ffmpeg;
 use clipcrop_core::ffprobe;
 use clipcrop_core::job;
@@ -35,6 +35,8 @@ pub fn run(uitest: bool, startup: Option<String>) -> Result<(), String> {
             commands::cancel_export,
             commands::set_shell,
             commands::shell_installed,
+            commands::whisper_status,
+            commands::transcribe,
             commands::report,
             commands::uitest_done,
         ])
@@ -142,6 +144,9 @@ pub fn selftest(clip: Option<String>) -> i32 {
                     format: OutputFormat::Mp4,
                     gif_fps: export_job::GIF_FPS,
                     gif_max_width: export_job::GIF_MAX_WIDTH,
+                    subtitle_mode: SubtitleMode::None,
+                    subtitle_file: None,
+                    subtitle_language: String::new(),
                 };
                 let out = dir.join("selftest_clip.mp4");
                 let args = export_job::build_args(&request, &out.to_string_lossy());

@@ -27,6 +27,8 @@ const HISTORY_LIMIT = 100;
 
 const state = {
   media: null,          // MediaInfo from Rust
+  whisper: null,        // { available, detail, model, language }
+  subtitles: null,      // { srt, ass, language, start, end }
   crop: { x: 0, y: 0, w: 16, h: 16 },
   trimIn: 0,
   trimOut: 0,
@@ -71,6 +73,8 @@ const ui = {
   shell: el('btnShell'),
   save: el('btnSave'),
   saveGif: el('btnSaveGif'),
+  transcribe: el('btnTranscribe'),
+  subtitleMode: el('subtitleMode'),
   cancel: el('btnCancel'),
   encoder: el('encoder'),
   aspect: el('chkAspect'),
@@ -427,6 +431,7 @@ function renderAll() {
   renderFields();
   const has = !!state.media;
   for (const b of [ui.play, ui.prev, ui.next, ui.reset, ui.save, ui.saveGif]) b.disabled = !has || state.busy;
+  ui.transcribe.disabled = !has || state.busy || !(state.whisper && state.whisper.available);
   ui.cancel.hidden = !state.busy;
   ui.play.textContent = state.playing ? '⏹ Parar' : '▶ Play';
   ui.play.classList.toggle('active', state.playing);
@@ -820,6 +825,49 @@ function resetCrop() {
   renderFields();
 }
 
+async function transcribe() {
+  if (!state.media || state.busy) return;
+  if (!state.whisper || !state.whisper.available) {
+    setStatus('faster-whisper não encontrado.', true);
+    return;
+  }
+  if (state.trimOut - state.trimIn <= 0.05) {
+    setStatus('Seleção curta demais para transcrever.', true);
+    return;
+  }
+
+  stopPlayback();
+  const out = outputSize(state.crop);
+  state.busy = true;
+  renderAll();
+  setStatus(`Transcrevendo com ${state.whisper.model}… isso pode levar um tempo.`);
+
+  try {
+    const result = await invoke('transcribe', {
+      path: state.media.path,
+      start: state.trimIn,
+      end: state.trimOut,
+      outputWidth: out.w,
+      outputHeight: out.h,
+    });
+    state.subtitles = {
+      ...result,
+      start: state.trimIn,
+      end: state.trimOut,
+    };
+    ui.subtitleMode.value = 'burn';
+    setStatus(
+      `${result.words} palavras (${result.language}) · legenda em ${result.srt}`,
+    );
+  } catch (err) {
+    state.subtitles = null;
+    setStatus(`Transcrição falhou: ${err}`, true);
+  } finally {
+    state.busy = false;
+    renderAll();
+  }
+}
+
 async function toggleShell() {
   try {
     const installed = await invoke('shell_installed');
@@ -837,6 +885,18 @@ async function save(format = 'mp4') {
     return;
   }
   stopPlayback();
+
+  const mode = ui.subtitleMode.value;
+  if (mode !== 'none' && !state.subtitles) {
+    setStatus('Legenda escolhida mas nada transcrito ainda. Clique em Transcrever.', true);
+    return;
+  }
+  const subtitleFile = mode === 'embed'
+    ? (state.subtitles && state.subtitles.srt)
+    : mode === 'burn'
+      ? (state.subtitles && state.subtitles.ass)
+      : null;
+  const subtitleLanguage = state.subtitles ? state.subtitles.language : '';
 
   state.busy = true;
   ui.progressWrap.hidden = false;
@@ -858,6 +918,9 @@ async function save(format = 'mp4') {
         audioStreams: state.media.audioStreams || [],
         copyAudio: ui.copyAudio.checked,
         format,
+        subtitleMode: format === 'gif' ? 'none' : mode,
+        subtitleFile,
+        subtitleLanguage,
       },
     });
   } catch (err) {
@@ -920,6 +983,7 @@ async function wire() {
   ui.shell.addEventListener('click', toggleShell);
   ui.save.addEventListener('click', () => save('mp4'));
   ui.saveGif.addEventListener('click', () => save('gif'));
+  ui.transcribe.addEventListener('click', transcribe);
   ui.cancel.addEventListener('click', async () => {
     setStatus('Cancelando…');
     await invoke('cancel_export');
@@ -1076,6 +1140,20 @@ async function boot() {
   } catch (err) {
     setStatus(`Não foi possível falar com o núcleo: ${err}`, true);
   }
+
+  // faster-whisper is optional: the button only lights up when the interpreter is found.
+  try {
+    state.whisper = await invoke('whisper_status');
+    ui.transcribe.title = state.whisper.available
+      ? `Transcreve a seleção com faster-whisper (${state.whisper.model}, ${state.whisper.language})`
+      : `faster-whisper indisponível: ${state.whisper.detail}`;
+    if (!state.whisper.available) {
+      console.warn('whisper:', state.whisper.detail);
+    }
+  } catch (err) {
+    state.whisper = { available: false, detail: String(err) };
+  }
+  renderAll();
 
   // A hidden self-check takes priority: it drives the UI itself.
   if (window.__UITEST__) {
@@ -1265,10 +1343,16 @@ async function runSelfTest(clip) {
 
     state.crop = { x: 0, y: 0, w: 320, h: 320 }; // 1:1, valid for a 640x360 frame
     renderCrop();
-    const cropScale = 1.25; // 640x360 fitted into 800x450
+    // Fit the real frame into the stubbed stage, whatever its aspect is.
+    const cropScale = Math.min(stageRect.width / media.displayWidth, stageRect.height / media.displayHeight);
+    const fitX = (stageRect.width - media.displayWidth * cropScale) / 2;
+    const fitY = (stageRect.height - media.displayHeight * cropScale) / 2;
+    const toStageX = (x) => fitX + x * cropScale;
+    const toStageY = (y) => fitY + y * cropScale;
+
     const seHandle = cropbox.querySelector('.handle[data-h="se"]');
-    const startX = (state.crop.x + state.crop.w) * cropScale;
-    const startY = (state.crop.y + state.crop.h) * cropScale;
+    const startX = toStageX(state.crop.x + state.crop.w);
+    const startY = toStageY(state.crop.y + state.crop.h);
     const cropEvent = (type, clientX, clientY, modifiers = {}) => new PointerEvent(type, {
       button: 0, buttons: type === 'pointerup' ? 0 : 1,
       clientX, clientY, bubbles: true, cancelable: true, pointerId: 2,
@@ -1277,7 +1361,7 @@ async function runSelfTest(clip) {
 
     seHandle.dispatchEvent(cropEvent('pointerdown', startX, startY));
     // 576x320 is ~1.8, inside the snap tolerance of 16:9.
-    seHandle.dispatchEvent(cropEvent('pointermove', startX + 320, startY));
+    seHandle.dispatchEvent(cropEvent('pointermove', startX + 256 * cropScale, startY));
     const snappedRatio = state.crop.w / state.crop.h;
     await check('crop snaps to 16:9', Math.abs(snappedRatio - 16 / 9) < 0.01,
       `${state.crop.w}x${state.crop.h} ratio=${snappedRatio.toFixed(4)}`);
@@ -1294,26 +1378,26 @@ async function runSelfTest(clip) {
     state.crop = { x: 0, y: 0, w: 320, h: 320 };
     renderCrop();
     seHandle.dispatchEvent(cropEvent('pointerdown', startX, startY));
-    seHandle.dispatchEvent(cropEvent('pointermove', startX + 100, startY));
+    seHandle.dispatchEvent(cropEvent('pointermove', startX + 50 * cropScale, startY));
     await check('no snap on a free ratio', state.guide && state.guide.active === null,
       `active=${state.guide && state.guide.active} crop=${state.crop.w}x${state.crop.h}`);
-    seHandle.dispatchEvent(cropEvent('pointerup', startX + 100, startY));
+    seHandle.dispatchEvent(cropEvent('pointerup', startX + 50 * cropScale, startY));
 
     // Shift locks the ratio the drag started with; Alt grows from the centre.
     state.crop = { x: 0, y: 0, w: 320, h: 200 }; // 1.6:1
     renderCrop();
-    seHandle.dispatchEvent(cropEvent('pointerdown', 320 * cropScale, 200 * cropScale));
-    seHandle.dispatchEvent(cropEvent('pointermove', (320 + 100) * cropScale, 200 * cropScale, { shiftKey: true }));
+    seHandle.dispatchEvent(cropEvent('pointerdown', toStageX(320), toStageY(200)));
+    seHandle.dispatchEvent(cropEvent('pointermove', toStageX(420), toStageY(200), { shiftKey: true }));
     const shiftRatio = state.crop.w / state.crop.h;
     await check('shift keeps the starting ratio', Math.abs(shiftRatio - 1.6) < 0.02,
       `${state.crop.w}x${state.crop.h} ratio=${shiftRatio.toFixed(3)}`);
-    seHandle.dispatchEvent(cropEvent('pointerup', (320 + 100) * cropScale, 200 * cropScale));
+    seHandle.dispatchEvent(cropEvent('pointerup', toStageX(420), toStageY(200)));
 
     state.crop = { x: 100, y: 100, w: 200, h: 200 };
     renderCrop();
     const eHandle = cropbox.querySelector('.handle[data-h="e"]');
-    const eX = (100 + 200) * cropScale;
-    const eY = (100 + 100) * cropScale;
+    const eX = toStageX(100 + 200);
+    const eY = toStageY(100 + 100);
     eHandle.dispatchEvent(cropEvent('pointerdown', eX, eY));
     eHandle.dispatchEvent(cropEvent('pointermove', eX + 50 * cropScale, eY, { altKey: true }));
     const centreX = state.crop.x + state.crop.w / 2;
@@ -1387,6 +1471,25 @@ async function runSelfTest(clip) {
     await invoke('start_export', { payload: { ...payload, format: 'gif' } });
     const gif = await waitDone();
     await check('export gif', !!(gif && gif.ok), gif ? (gif.path || gif.error) : 'timeout');
+
+    // Transcription, when faster-whisper is configured on this machine.
+    if (state.whisper && state.whisper.available) {
+      try {
+        const t = await invoke('transcribe', {
+          path: clip,
+          start: 0,
+          end: Math.min(3, media.duration),
+          outputWidth: media.displayWidth,
+          outputHeight: media.displayHeight,
+        });
+        await check('transcribe', typeof t.srt === 'string' && t.srt.endsWith('.srt'),
+          `${t.words} words, language ${t.language}, ${t.ass.endsWith('.ass') ? 'ass ok' : 'no ass'}`);
+      } catch (err) {
+        await check('transcribe', false, String(err));
+      }
+    } else {
+      await report('info whisper not configured, skipping transcription');
+    }
   } catch (err) {
     failed = true;
     await report(`FAIL media ${err}`);

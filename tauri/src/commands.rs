@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use clipcrop_core::crop_math::{self as cm, RectI, SizeI};
-use clipcrop_core::export_job::{self, ExportRequest, OutputFormat};
+use clipcrop_core::export_job::{self, ExportRequest, OutputFormat, SubtitleMode};
 use clipcrop_core::ffmpeg::{self, Tools};
 use clipcrop_core::ffprobe::{self, AudioStream, MediaInfo};
-use clipcrop_core::{job, logging, shell};
+use clipcrop_core::{job, logging, shell, whisper};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -156,6 +156,118 @@ pub fn probe(state: State<'_, AppState>, path: String) -> Result<MediaDto, Strin
     Ok(info.into())
 }
 
+/// Whether faster-whisper is usable, and where it was found.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhisperStatus {
+    pub available: bool,
+    pub detail: String,
+    pub model: String,
+    pub language: String,
+}
+
+#[tauri::command]
+pub fn whisper_status() -> WhisperStatus {
+    match whisper::detect() {
+        Ok(setup) => WhisperStatus {
+            available: true,
+            detail: setup.python.to_string_lossy().into_owned(),
+            model: setup.model,
+            language: setup.language,
+        },
+        Err(err) => WhisperStatus {
+            available: false,
+            detail: err,
+            model: String::new(),
+            language: String::new(),
+        },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptResult {
+    pub srt: String,
+    pub ass: String,
+    pub words: usize,
+    pub language: String,
+}
+
+/// Transcribes the selection and writes `<stem>_clip.srt` and `.ass` next to the source.
+#[tauri::command]
+pub fn transcribe(
+    state: State<'_, AppState>,
+    path: String,
+    start: f64,
+    end: f64,
+    output_width: i32,
+    output_height: i32,
+) -> Result<TranscriptResult, String> {
+    let tools = state.tools()?;
+    let setup = whisper::detect()?;
+    let source = std::path::Path::new(&path);
+
+    // Whisper wants mono 16 kHz; extracting first also keeps the model off the video demuxer.
+    let dir = std::env::temp_dir().join(format!("clipcrop-audio-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let wav = dir.join("audio.wav");
+
+    let mut cmd = std::process::Command::new(&tools.ffmpeg);
+    cmd.args([
+        "-y", "-hide_banner", "-v", "error", "-nostdin",
+        "-ss", &format!("{start:.3}"),
+        "-to", &format!("{end:.3}"),
+        "-i", &path,
+        "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+        &wav.to_string_lossy(),
+    ])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped());
+
+    let output = job::spawn(&mut cmd)
+        .map_err(|e| format!("could not run ffmpeg: {e}"))?
+        .wait_with_output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!(
+            "extração do áudio falhou: {}",
+            String::from_utf8_lossy(&output.stderr).lines().last().unwrap_or("")
+        ));
+    }
+
+    log::info!("transcribing {path} [{start:.3}, {end:.3}] with {}", setup.model);
+    let transcript = whisper::transcribe(&setup, &wav, false);
+    let _ = std::fs::remove_dir_all(&dir);
+    let transcript = transcript?;
+
+    if transcript.is_empty() {
+        return Err("nenhuma fala detectada no trecho".into());
+    }
+
+    // Subtitles live beside the clip the export will produce.
+    let stem = source
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "clip".into());
+    let clip = source.with_file_name(format!("{stem}_clip.mp4"));
+    let size = SizeI::new(output_width.max(2), output_height.max(2));
+    let (srt, ass) = whisper::write_subtitles(&transcript, &clip, size)?;
+
+    log::info!(
+        "transcript: {} words, language {}",
+        transcript.words.len(),
+        transcript.language
+    );
+
+    Ok(TranscriptResult {
+        srt: srt.to_string_lossy().into_owned(),
+        ass: ass.to_string_lossy().into_owned(),
+        words: transcript.words.len(),
+        language: transcript.language,
+    })
+}
+
 /// Payload the frontend sends to start an export.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,6 +283,13 @@ pub struct ExportPayload {
     #[serde(default)]
     pub audio_streams: Vec<AudioStream>,
     pub copy_audio: bool,
+    /// "none", "embed" or "burn".
+    #[serde(default)]
+    pub subtitle_mode: Option<String>,
+    #[serde(default)]
+    pub subtitle_file: Option<String>,
+    #[serde(default)]
+    pub subtitle_language: Option<String>,
     /// "mp4" (default) or "gif".
     #[serde(default)]
     pub format: Option<String>,
@@ -238,6 +357,13 @@ pub fn start_export(
         format,
         gif_fps: payload.gif_fps.unwrap_or(export_job::GIF_FPS),
         gif_max_width: payload.gif_max_width.unwrap_or(export_job::GIF_MAX_WIDTH),
+        subtitle_mode: match payload.subtitle_mode.as_deref() {
+            Some("embed") => SubtitleMode::Embed,
+            Some("burn") => SubtitleMode::Burn,
+            _ => SubtitleMode::None,
+        },
+        subtitle_file: payload.subtitle_file.clone(),
+        subtitle_language: payload.subtitle_language.clone().unwrap_or_default(),
     };
 
     log::info!(
