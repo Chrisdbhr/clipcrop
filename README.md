@@ -33,6 +33,8 @@ Every push to `main` runs the tests, works out the next version from the commit 
 
 The badge at the top is updated by the same job. Pull requests run the tests only.
 
+The release body is built from the commits themselves, grouped into Features, Fixes and Other changes, and ends with one markdown link to the comparison. GitHub's own generator is not used: it only lists merged pull requests, so a repository that pushes straight to main gets a body with nothing but a bare changelog URL.
+
 ## Subtitles
 
 The **Transcrever** button lights up when the app finds faster-whisper. It transcribes the current selection and writes `<name>_clip.srt` and `<name>_clip.ass` beside the source.

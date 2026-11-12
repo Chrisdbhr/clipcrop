@@ -60,6 +60,18 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/next-version.ps1
 
+      - name: Release notes
+        if: steps.version.outputs.bump != 'none' && steps.version.outputs.version != ''
+        shell: pwsh
+        run: |
+          $previous = git describe --tags --abbrev=0 2>$null
+          if ($LASTEXITCODE -ne 0) { $previous = "" }
+          ./.github/scripts/release-notes.ps1 `
+            -Version "${{ steps.version.outputs.version }}" `
+            -PreviousTag "$previous" `
+            -Repo "${{ github.repository }}" `
+            -OutputFile notes.md
+
       - name: Release
         if: steps.version.outputs.bump != 'none' && steps.version.outputs.version != ''
         shell: pwsh
@@ -73,7 +85,7 @@ jobs:
           gh release create $version dist/ClipCrop.exe `
             --target ${{ github.sha }} `
             --title $version `
-            --generate-notes `
+            --notes-file notes.md `
             --latest
 
       - name: Point the download badge at this version
