@@ -457,16 +457,32 @@ async function openPath(path) {
     resetHistory();
 
     video.src = tauri.core.convertFileSrc(path);
-    video.currentTime = 0;
 
     document.title = `ClipCrop — ${path.split(/[\\/]/).pop()}`;
     setStatus(`${media.displayWidth}×${media.displayHeight} · ${media.fps.toFixed(3)} fps · ${formatTime(media.duration)} · ${media.videoCodec}`);
     renderAll();
-    await seekTo(0, true);
+
+    // Start playing as soon as the metadata is there. Silent autoplay would look broken, so a
+    // refused gesture leaves it paused with a hint instead of muting.
+    await waitForMetadata();
+    await startPlayback(state.trimIn, false);
   } catch (err) {
     setStatus(`Não foi possível abrir: ${err}`, true);
     console.error(err);
   }
+}
+
+/** Resolves once the video element has metadata, or after a short timeout. */
+function waitForMetadata() {
+  return new Promise((resolve) => {
+    if (video.readyState >= 1) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(resolve, 5000);
+    video.addEventListener('loadedmetadata', () => { clearTimeout(timer); resolve(); }, { once: true });
+    video.addEventListener('error', () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
 }
 
 function openDialog() {
@@ -516,6 +532,14 @@ function requestSeek(seconds) {
   }, 30);
 }
 
+/** Drops a seek that has not run yet, so it cannot fight playback. */
+function cancelPendingSeek() {
+  if (state.seekTimer) {
+    clearTimeout(state.seekTimer);
+    state.seekTimer = 0;
+  }
+}
+
 /* Volume: the element is unmuted by default; the slider and the mute button drive it. */
 function updateVolumeUi() {
   const silent = video.muted || video.volume === 0;
@@ -534,21 +558,25 @@ function toggleMute() {
 
 // ------------------------------------------------------------------ playback
 
-async function togglePlayback() {
+/**
+ * Starts playback from `from` and stops at the selection end.
+ *
+ * `mutedFallback` is for actions the user just triggered: if the browser refuses audible playback
+ * the picture still moves. Automatic playback passes false, because silent autoplay looks broken.
+ */
+async function startPlayback(from, mutedFallback = true) {
   if (!state.media) return;
-  if (state.playing) {
-    stopPlayback();
-    return;
-  }
   if (state.trimOut - state.trimIn < 0.05) {
     setStatus('Seleção curta demais para tocar.', true);
     return;
   }
 
-  // Jump to the selection start and start playing without awaiting anything in between: the
-  // browser only allows audible playback while the user gesture is still fresh.
-  state.playhead = state.trimIn;
-  video.currentTime = state.trimIn;
+  // Jump and play without awaiting anything in between: the browser only allows audible playback
+  // while the user gesture is still fresh.
+  cancelPendingSeek();
+  const start = clampTime(from);
+  state.playhead = start;
+  video.currentTime = start;
   state.playing = true;
   renderAll();
   setStatus('Tocando seleção…');
@@ -556,8 +584,7 @@ async function togglePlayback() {
   try {
     await video.play();
   } catch (err) {
-    // Autoplay policy refused audible playback: fall back to muted so the picture still moves.
-    if (err && err.name === 'NotAllowedError') {
+    if (err && err.name === 'NotAllowedError' && mutedFallback) {
       video.muted = true;
       updateVolumeUi();
       try {
@@ -569,6 +596,11 @@ async function togglePlayback() {
         setStatus(`Não foi possível tocar: ${again}`, true);
         return;
       }
+    } else if (err && err.name === 'NotAllowedError') {
+      state.playing = false;
+      renderAll();
+      setStatus('Pressione Espaço para tocar.');
+      return;
     } else {
       state.playing = false;
       renderAll();
@@ -577,6 +609,15 @@ async function togglePlayback() {
     }
   }
   tickPlayback();
+}
+
+async function togglePlayback() {
+  if (!state.media) return;
+  if (state.playing) {
+    stopPlayback();
+    return;
+  }
+  await startPlayback(state.trimIn);
 }
 
 function tickPlayback() {
@@ -778,11 +819,21 @@ function onTimelinePointerMove(event) {
 }
 
 function onTimelinePointerUp(event) {
-  if (state.drag && state.drag.kind !== 'crop') {
+  const kind = state.drag && state.drag.kind;
+  if (kind && kind !== 'crop') {
     state.drag = null;
     try { timeline.releasePointerCapture(event.pointerId); } catch { /* already released */ }
     endEdit();
     renderFields();
+
+    // Releasing the in/out marker plays what it just marked: from the new start, or the last
+    // couple of seconds before the new end, so the cut frame is seen and heard.
+    if (kind === 'trimIn') {
+      startPlayback(state.trimIn);
+    } else if (kind === 'trimOut') {
+      const tail = Math.max(state.trimIn, state.trimOut - 2);
+      startPlayback(tail);
+    }
   }
 }
 
@@ -1230,6 +1281,11 @@ async function runSelfTest(clip) {
       `${video.videoWidth}x${video.videoHeight}`);
     await check('video duration', Math.abs(video.duration - media.duration) < 0.2, `${video.duration.toFixed(3)}`);
 
+    // Audio must be live by default; the self-test mutes right after for the hidden run.
+    await check('audio unmuted by default', video.muted === false && video.volume === 1,
+      `muted=${video.muted} volume=${video.volume}`);
+    video.muted = true; // never make noise during a hidden check
+
     await seekTo(Math.min(0.5, media.duration / 2), true);
     await check('seek', Math.abs(video.currentTime - Math.min(0.5, media.duration / 2)) < 0.2, `${video.currentTime.toFixed(3)}`);
 
@@ -1251,20 +1307,22 @@ async function runSelfTest(clip) {
     }));
 
     fire('pointerdown', 0, at(0.25));
-    fire('pointerup', 0, at(0.25));
     const expectedIn = media.duration * 0.25;
     await check('left click sets in', Math.abs(state.trimIn - expectedIn) < 0.2,
       `in=${state.trimIn.toFixed(3)} expected=${expectedIn.toFixed(3)}`);
     await check('left click moves playhead', Math.abs(state.playhead - state.trimIn) < 0.05,
       `playhead=${state.playhead.toFixed(3)}`);
+    fire('pointerup', 0, at(0.25));
+    stopPlayback(); // releasing a marker starts playback now
 
     fire('pointerdown', 2, at(0.8));
-    fire('pointerup', 2, at(0.8));
     const expectedOut = media.duration * 0.8;
     await check('right click sets out', Math.abs(state.trimOut - expectedOut) < 0.2,
       `out=${state.trimOut.toFixed(3)} expected=${expectedOut.toFixed(3)}`);
     await check('right click moves playhead', Math.abs(state.playhead - state.trimOut) < 0.05,
       `playhead=${state.playhead.toFixed(3)}`);
+    fire('pointerup', 2, at(0.8));
+    stopPlayback();
 
     const inBefore = state.trimIn;
     const outBefore = state.trimOut;
@@ -1321,15 +1379,29 @@ async function runSelfTest(clip) {
     await check('ctrl+z restores the crop', state.crop.w === 320 && state.crop.h === 320,
       `${state.crop.w}x${state.crop.h}`);
 
+    // Releasing an in/out marker starts playback: from the new start, or the tail before the end.
+    stopPlayback();
+    fire('pointerdown', 0, at(0.3));
+    fire('pointerup', 0, at(0.3));
+    await new Promise((r) => setTimeout(r, 200));
+    await check('releasing in starts playback',
+      state.playing && video.currentTime >= state.trimIn - 0.15,
+      `playing=${state.playing} t=${video.currentTime.toFixed(2)} in=${state.trimIn.toFixed(2)}`);
+    stopPlayback();
+
+    fire('pointerdown', 2, at(0.8));
+    fire('pointerup', 2, at(0.8));
+    await new Promise((r) => setTimeout(r, 200));
+    const tailStart = Math.max(state.trimIn, state.trimOut - 2);
+    await check('releasing out plays the tail',
+      state.playing && video.currentTime >= tailStart - 0.15,
+      `playing=${state.playing} t=${video.currentTime.toFixed(2)} tail=${tailStart.toFixed(2)}`);
+    stopPlayback();
+
     resetHistory();
     state.crop = fullFrame({ w: media.displayWidth, h: media.displayHeight });
     renderAll();
 
-    // Audio must be live by default; the self-test mutes only for the hidden run.
-    await check('audio unmuted by default', video.muted === false && video.volume === 1,
-      `muted=${video.muted} volume=${video.volume}`);
-
-    video.muted = true; // never make noise during a hidden check
     await video.play();
     await new Promise((r) => setTimeout(r, 400));
     const decoded = video.webkitVideoDecodedByteCount || 0;
@@ -1490,6 +1562,15 @@ async function runSelfTest(clip) {
     } else {
       await report('info whisper not configured, skipping transcription');
     }
+
+    // Opening a clip starts playback by itself.
+    stopPlayback();
+    await openPath(clip);
+    await new Promise((r) => setTimeout(r, 400));
+    await check('opening a clip starts playback',
+      state.playing && !video.paused,
+      `playing=${state.playing} paused=${video.paused} t=${video.currentTime.toFixed(2)}`);
+    stopPlayback();
   } catch (err) {
     failed = true;
     await report(`FAIL media ${err}`);

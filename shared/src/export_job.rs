@@ -163,10 +163,12 @@ pub fn build_filters(r: &ExportRequest) -> Option<String> {
     Some(parts.join(","))
 }
 
-/// Filter graph for a GIF: crop, downscale, fixed frame rate, then a two-pass palette in one graph.
+/// Filter graph for a GIF: crop, burned captions, downscale, fixed frame rate, then a two-pass
+/// palette in one graph.
 ///
 /// `palettegen`/`paletteuse` is what separates a clean GIF from a dithered mess; `stats_mode=diff`
 /// spends the palette on the pixels that change, and `diff_mode=rectangle` only redraws those.
+/// Captions are burned before the downscale so the ASS coordinates match the cropped frame.
 pub fn build_gif_filters(r: &ExportRequest) -> String {
     let mut parts: Vec<String> = Vec::new();
 
@@ -175,6 +177,12 @@ pub fn build_gif_filters(r: &ExportRequest) -> String {
             "crop={}:{}:{}:{}",
             r.crop.w, r.crop.h, r.crop.x, r.crop.y
         ));
+    }
+
+    if r.subtitle_mode == SubtitleMode::Burn
+        && let Some(path) = r.subtitle_file.as_ref().filter(|p| !p.trim().is_empty())
+    {
+        parts.push(format!("subtitles={}", escape_filter_path(path)));
     }
 
     let source_width = if is_full_frame(r.crop, r.display_size) {
@@ -682,13 +690,27 @@ mod tests {
     }
 
     #[test]
-    fn gif_ignores_subtitles() {
+    fn gif_burns_subtitles_before_the_downscale() {
         let mut r = request();
         r.format = OutputFormat::Gif;
         r.subtitle_mode = SubtitleMode::Burn;
-        r.subtitle_file = Some("a.ass".into());
+        r.subtitle_file = Some(r"C:\videos\clip.ass".into());
         let filters = build_gif_filters(&r);
-        assert!(!filters.contains("subtitles="));
+
+        let subs_at = filters.find("subtitles=").expect("subtitles filter");
+        let scale_at = filters.find("scale=").expect("scale filter");
+        assert!(subs_at < scale_at, "captions must be drawn at full size: {filters}");
+        assert!(filters.contains(r"subtitles='C\:/videos/clip.ass'"), "{filters}");
+        assert!(filters.contains("palettegen"));
+    }
+
+    #[test]
+    fn gif_ignores_an_embedded_track() {
+        let mut r = request();
+        r.format = OutputFormat::Gif;
+        r.subtitle_mode = SubtitleMode::Embed;
+        r.subtitle_file = Some("a.srt".into());
+        assert!(!build_gif_filters(&r).contains("subtitles="));
     }
 
     #[test]

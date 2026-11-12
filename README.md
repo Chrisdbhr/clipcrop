@@ -14,8 +14,9 @@ Open a clip, then work on the timeline and on the preview.
 - Drag a handle on the crop rectangle to resize it. Guides for 16:9, 4:3, 1:1 and 9:16 appear while you drag and snap within 5%. Hold Shift to keep the ratio you started with, Alt to grow from the centre.
 - Space plays the selection with sound. I and O set the start and end from the keyboard.
 - Ctrl+Z undoes, Ctrl+Y redoes.
+- Opening a clip starts playing. Releasing the start marker plays from the new start; releasing the end marker plays the last two seconds, so the cut frame is seen and heard.
 
-Save writes `<name>_clip.mp4` beside the source and never overwrites. The GIF button writes `<name>_clip.gif` at 480 px wide, 15 fps, no audio.
+Save writes `<name>_clip.mp4` beside the source and never overwrites. The GIF button writes `<name>_clip.gif` at 480 px wide, 15 fps, no audio, with burned captions if you asked for them.
 
 ## Output
 

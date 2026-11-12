@@ -101,8 +101,17 @@ fn frame_at(ffmpeg: &Path, source: &Path, seconds: f64) -> (usize, usize, Vec<u8
     let mut reader = decoder.read_info().expect("png header");
     let mut buffer = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buffer).expect("png frame");
-    assert_eq!(info.color_type, png::ColorType::Rgb);
-    (info.width as usize, info.height as usize, buffer)
+
+    // GIF frames decode as RGBA; normalise so the pixel checks stay simple.
+    let rgb = match info.color_type {
+        png::ColorType::Rgb => buffer[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgba => buffer[..info.buffer_size()]
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect(),
+        other => panic!("unexpected png colour type {other:?}"),
+    };
+    (info.width as usize, info.height as usize, rgb)
 }
 
 /// Counts near-white pixels in a horizontal band.
@@ -202,6 +211,35 @@ fn burned_captions_draw_white_pixels_in_the_tiktok_band() {
     // And nothing outside the band: the caption must be positioned, not stretched.
     let outside = bright_in_band(width, &buffer, 0, band_top);
     assert_eq!(outside, 0, "caption leaked above the band");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn gif_burns_captions_too() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("gif");
+    let source = vertical_clip(&tools.ffmpeg, &dir);
+    let size = SizeI::new(1080, 1920);
+
+    let (_srt, ass) = whisper::write_subtitles(&sample_transcript(), &source, size).expect("subs");
+    let mut request = base_request(&source, size);
+    request.format = OutputFormat::Gif;
+    request.subtitle_mode = SubtitleMode::Burn;
+    request.subtitle_file = Some(ass.to_string_lossy().into_owned());
+    request.output_size = SizeI::new(480, 853);
+
+    let out = export(&tools, &request);
+    assert_eq!(out.extension().unwrap(), "gif");
+
+    let (width, height, buffer) = frame_at(&tools.ffmpeg, &out, 0.5);
+    assert_eq!(width, 480, "gif must stay at the 480 px cap");
+
+    // The caption band is the same fraction of the height, whatever the scale.
+    let band_top = (height as f64 * 0.55) as usize;
+    let band_bottom = (height as f64 * 0.70) as usize;
+    let bright = bright_in_band(width, &buffer, band_top, band_bottom);
+    assert!(bright > 100, "expected burned caption pixels in the gif, found {bright}");
 
     std::fs::remove_dir_all(&dir).ok();
 }
