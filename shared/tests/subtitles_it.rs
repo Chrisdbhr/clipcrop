@@ -105,10 +105,10 @@ fn frame_at(ffmpeg: &Path, source: &Path, seconds: f64) -> (usize, usize, Vec<u8
     // GIF frames decode as RGBA; normalise so the pixel checks stay simple.
     let rgb = match info.color_type {
         png::ColorType::Rgb => buffer[..info.buffer_size()].to_vec(),
-        png::ColorType::Rgba => buffer[..info.buffer_size()]
-            .chunks_exact(4)
-            .flat_map(|p| [p[0], p[1], p[2]])
-            .collect(),
+        png::ColorType::Rgba => {
+            let (pixels, _) = buffer[..info.buffer_size()].as_chunks::<4>();
+            pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()
+        }
         other => panic!("unexpected png colour type {other:?}"),
     };
     (info.width as usize, info.height as usize, rgb)

@@ -1,0 +1,5 @@
+[toolchain]
+# Pinned so `clippy -D warnings` means the same thing locally and in CI. Bump it on purpose: a new
+# stable release can add lints that turn a green build red without a single code change.
+channel = "1.92.0"
+components = ["clippy", "rustfmt"]

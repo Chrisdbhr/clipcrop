@@ -213,7 +213,9 @@ fn build_hicon(rgba: &[u8], width: u32, height: u32) -> Option<HICON> {
 
         // GPUI wants premultiplied alpha in BGRA order.
         let target = std::slice::from_raw_parts_mut(bits as *mut u8, rgba.len());
-        for (source, destination) in rgba.chunks_exact(4).zip(target.chunks_exact_mut(4)) {
+        let (sources, _) = rgba.as_chunks::<4>();
+        let (destinations, _) = target.as_chunks_mut::<4>();
+        for (source, destination) in sources.iter().zip(destinations.iter_mut()) {
             let (r, g, b, a) = (
                 source[0] as u32,
                 source[1] as u32,
