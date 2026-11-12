@@ -1,0 +1,29 @@
+[package]
+name = "clipcrop-tauri"
+version = "0.1.0"
+edition = "2024"
+description = "ClipCrop — trim one range and crop one rectangle (Tauri build)"
+
+[lib]
+name = "clipcrop_tauri"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ClipCrop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+clipcrop-core = { path = "../shared" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 1

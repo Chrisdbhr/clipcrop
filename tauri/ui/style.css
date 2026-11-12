@@ -1,0 +1,302 @@
+:root {
+  --bg: #1c1c1c;
+  --panel: #262626;
+  --button: #373737;
+  --button-hover: #454545;
+  --text: #dadada;
+  --muted: #9a9a9a;
+  --accent: #4f9be0;
+  --ok: #6fbf6f;
+  --danger: #d06060;
+  --input: #2f2f2f;
+}
+
+* { box-sizing: border-box; }
+
+/* An author `display` rule beats the UA stylesheet's `[hidden] { display: none }`, so `hidden`
+   silently stops working on elements that set display (that is how the "open a video" hint stayed
+   on screen over an open clip). Make the attribute authoritative. */
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.4 "Segoe UI", system-ui, sans-serif;
+  overflow: hidden;
+  user-select: none;
+}
+
+#app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+/* ---------------------------------------------------------------- toolbar */
+#toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  background: var(--panel);
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+}
+
+button {
+  background: var(--button);
+  color: var(--text);
+  border: 0;
+  border-radius: 4px;
+  padding: 6px 12px;
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+button:hover:not(:disabled) { background: var(--button-hover); }
+button:active:not(:disabled) { background: #2a2a2a; }
+button:disabled { color: #6a6a6a; background: #2a2a2a; cursor: default; }
+button.danger { background: #5a2f2f; }
+button.danger:hover { background: #6d3a3a; }
+button.active { outline: 1px solid var(--accent); }
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.check input { accent-color: var(--accent); }
+
+.muted { color: var(--muted); }
+.ok { color: var(--ok); }
+
+#encoder { margin-left: auto; padding-left: 12px; }
+
+/* ------------------------------------------------------------------ stage */
+#stage {
+  position: relative;
+  flex: 1 1 auto;
+  margin: 0 8px;
+  background: #141414;
+  overflow: hidden;
+  min-height: 120px;
+}
+
+#video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #141414;
+}
+
+#hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #6a6a6a;
+  pointer-events: none;
+}
+
+/* The crop rectangle dims everything outside itself with a huge shadow. */
+#cropbox {
+  position: absolute;
+  border: 1px solid #f0f0f0;
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);
+  cursor: move;
+  touch-action: none;
+}
+
+#cropbox::before,
+#cropbox::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+/* Rule-of-thirds guides. */
+#cropbox::before {
+  background:
+    linear-gradient(to right, transparent calc(33.33% - 0.5px), rgba(255,255,255,.25) calc(33.33% - 0.5px), rgba(255,255,255,.25) calc(33.33% + 0.5px), transparent calc(33.33% + 0.5px)),
+    linear-gradient(to right, transparent calc(66.66% - 0.5px), rgba(255,255,255,.25) calc(66.66% - 0.5px), rgba(255,255,255,.25) calc(66.66% + 0.5px), transparent calc(66.66% + 0.5px));
+}
+#cropbox::after {
+  background:
+    linear-gradient(to bottom, transparent calc(33.33% - 0.5px), rgba(255,255,255,.25) calc(33.33% - 0.5px), rgba(255,255,255,.25) calc(33.33% + 0.5px), transparent calc(33.33% + 0.5px)),
+    linear-gradient(to bottom, transparent calc(66.66% - 0.5px), rgba(255,255,255,.25) calc(66.66% - 0.5px), rgba(255,255,255,.25) calc(66.66% + 0.5px), transparent calc(66.66% + 0.5px));
+}
+
+.handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  background: #fff;
+  border-radius: 1px;
+  touch-action: none;
+}
+.handle[data-h="nw"] { left: -5px; top: -5px; cursor: nwse-resize; }
+.handle[data-h="n"]  { left: calc(50% - 5px); top: -5px; cursor: ns-resize; }
+.handle[data-h="ne"] { right: -5px; top: -5px; cursor: nesw-resize; }
+.handle[data-h="e"]  { right: -5px; top: calc(50% - 5px); cursor: ew-resize; }
+.handle[data-h="se"] { right: -5px; bottom: -5px; cursor: nwse-resize; }
+.handle[data-h="s"]  { left: calc(50% - 5px); bottom: -5px; cursor: ns-resize; }
+.handle[data-h="sw"] { left: -5px; bottom: -5px; cursor: nesw-resize; }
+.handle[data-h="w"]  { left: -5px; top: calc(50% - 5px); cursor: ew-resize; }
+
+#cropLabel {
+  position: absolute;
+  left: 0;
+  top: -20px;
+  padding: 1px 5px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* Aspect-ratio guides: ghost rectangles for 16:9, 4:3, 1:1 and 9:16 while resizing. */
+#guides {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.guide {
+  position: absolute;
+  border: 1px dashed rgba(255, 255, 255, 0.3);
+}
+
+.guide.active {
+  border: 1px solid var(--accent);
+  box-shadow: 0 0 0 1px rgba(79, 155, 224, 0.35);
+}
+
+/* --------------------------------------------------------------- timeline */
+#timeline {
+  position: relative;
+  flex: 0 0 64px;
+  margin: 8px 8px 0;
+  background: #101010;
+  touch-action: none;
+  cursor: pointer;
+}
+
+#track {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: 50%;
+  height: 10px;
+  margin-top: -5px;
+  background: #464646;
+  border-radius: 2px;
+}
+
+#selection {
+  position: absolute;
+  top: 50%;
+  height: 10px;
+  margin-top: -5px;
+  background: var(--accent);
+  border-radius: 2px;
+}
+
+.trim {
+  position: absolute;
+  top: 50%;
+  width: 2px;
+  height: 22px;
+  margin-top: -11px;
+  margin-left: -1px;
+  border-radius: 1px;
+  cursor: ew-resize;
+}
+
+/* In/out are lines like the playhead, only shorter and in their own colours. */
+#inHandle { background: #6fbf6f; }
+#outHandle { background: #e07070; }
+
+#playhead {
+  position: absolute;
+  top: 50%;
+  width: 2px;
+  height: 30px;
+  margin-top: -15px;
+  margin-left: -1px;
+  background: #ffc828;
+  pointer-events: none;
+}
+
+/* ----------------------------------------------------------------- fields */
+#fields {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+}
+
+#fields label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+input.time, input.num {
+  background: var(--input);
+  color: var(--text);
+  border: 1px solid #3d3d3d;
+  border-radius: 3px;
+  padding: 3px 6px;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+input.time { width: 82px; }
+input.num { width: 62px; }
+input:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+input::-webkit-outer-spin-button,
+input::-webkit-inner-spin-button { opacity: 1; }
+
+.sep { width: 1px; height: 18px; background: #3a3a3a; }
+
+/* --------------------------------------------------------------- progress */
+#progressWrap {
+  flex: 0 0 auto;
+  margin: 0 8px;
+  height: 10px;
+  background: #333;
+  border-radius: 3px;
+  overflow: hidden;
+}
+#progress {
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+}
+
+/* ----------------------------------------------------------------- status */
+#status {
+  flex: 0 0 auto;
+  padding: 6px 10px 8px;
+  color: var(--muted);
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  min-height: 26px;
+}
+#statusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#statusText.error { color: var(--danger); }
+#hintKeys { font-size: 12px; }

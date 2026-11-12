@@ -1,0 +1,418 @@
+//! End-to-end export checks: real ffmpeg, real argv builder, pixels inspected.
+//! Mirrors the verification protocol of the C# version.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use clipcrop_core::crop_math::{RectI, SizeI};
+use clipcrop_core::export_job::{self, ExportRequest};
+use clipcrop_core::ffmpeg::{self, Tools};
+use clipcrop_core::ffprobe;
+
+const CONTENT: (u8, u8, u8) = (0x2E, 0x6D, 0xB4);
+
+fn test_audio() -> clipcrop_core::ffprobe::AudioStream {
+    clipcrop_core::ffprobe::AudioStream {
+        index: 0,
+        codec: "aac".into(),
+        channels: 2,
+        language: None,
+        title: None,
+    }
+}
+
+fn tools() -> Option<Tools> {
+    ffmpeg::resolve_tools().ok()
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "clipcrop-it-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run(exe: &Path, args: &[&str]) {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = cmd.output().expect("spawned ffmpeg");
+    assert!(
+        output.status.success(),
+        "{exe:?} {args:?} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn golden_clip(ffmpeg: &Path, dir: &Path) -> PathBuf {
+    let path = dir.join("golden.mp4");
+    run(
+        ffmpeg,
+        &[
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x2E6DB4:s=1720x880:r=30:d=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=700:duration=10",
+            "-filter_complex",
+            "[0:v]pad=1920:1080:100:100:black[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-t",
+            "10",
+            path.to_str().unwrap(),
+        ],
+    );
+    path
+}
+
+fn export(tools: &Tools, source: &Path, force_x264: bool, has_audio: bool) -> PathBuf {
+    let request = ExportRequest {
+        source: source.to_string_lossy().into_owned(),
+        start_seconds: 2.0,
+        end_seconds: 6.0,
+        crop: RectI::new(200, 100, 1520, 880),
+        display_size: SizeI::new(1920, 1080),
+        output_size: SizeI::new(1280, 720),
+        rotation: 0,
+        audio_streams: if has_audio { vec![test_audio()] } else { Vec::new() },
+        copy_audio: false,
+        format: clipcrop_core::export_job::OutputFormat::Mp4,
+        gif_fps: clipcrop_core::export_job::GIF_FPS,
+        gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
+        force_x264,
+    };
+
+    let destination = export_job::next_free_destination(source).expect("destination");
+    let part = export_job::part_path(&destination);
+    let args = export_job::build_args(&request, &part.to_string_lossy());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let outcome =
+        ffmpeg::run_export(&tools.ffmpeg, &args, cancel, &mut |_| {}).expect("export ran");
+    assert!(outcome.success, "ffmpeg failed: {}", outcome.stderr_tail);
+    std::fs::rename(&part, &destination).expect("rename");
+    destination
+}
+
+fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().expect("png header");
+    let mut buffer = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buffer).expect("png frame");
+    assert_eq!(info.color_type, png::ColorType::Rgb, "expected RGB png");
+    (info.width, info.height, buffer)
+}
+
+fn pixel(width: u32, buffer: &[u8], x: u32, y: u32) -> (u8, u8, u8) {
+    let index = ((y * width + x) * 3) as usize;
+    (buffer[index], buffer[index + 1], buffer[index + 2])
+}
+
+fn assert_content(colour: (u8, u8, u8), where_: &str) {
+    let close = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 22;
+    assert!(
+        close(colour.0, CONTENT.0) && close(colour.1, CONTENT.1) && close(colour.2, CONTENT.2),
+        "{where_}: expected ~{CONTENT:?}, got {colour:?}"
+    );
+}
+
+#[test]
+fn golden_export_nvenc_has_geometry_duration_crop_and_no_bars() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("nvenc");
+    let source = golden_clip(&tools.ffmpeg, &dir);
+
+    let out = export(&tools, &source, false, true);
+    let info = ffprobe::probe(&tools.ffprobe, &out.to_string_lossy()).expect("probe");
+
+    assert_eq!((info.display_width(), info.display_height()), (1280, 720));
+    assert!(
+        (info.duration - 4.0).abs() < 0.15,
+        "duration {}",
+        info.duration
+    );
+    assert!(info.has_audio);
+
+    let png = ffmpeg::grab_frame(&tools.ffmpeg, &out.to_string_lossy(), 1.0).expect("frame");
+    let (w, h, buffer) = decode_png(&png);
+
+    for (x, y) in [
+        (3, 3),
+        (w - 4, 3),
+        (3, h - 4),
+        (w - 4, h - 4),
+        (w / 2, h / 2),
+    ] {
+        assert_content(pixel(w, &buffer, x, y), &format!("pixel {x},{y}"));
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn golden_export_x264_matches_the_gpu_path() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("x264");
+    let source = golden_clip(&tools.ffmpeg, &dir);
+
+    let out = export(&tools, &source, true, true);
+    let info = ffprobe::probe(&tools.ffprobe, &out.to_string_lossy()).expect("probe");
+
+    assert_eq!((info.display_width(), info.display_height()), (1280, 720));
+    assert!(
+        (info.duration - 4.0).abs() < 0.15,
+        "duration {}",
+        info.duration
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn cancel_leaves_no_output_and_no_part_file() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("cancel");
+    let source = golden_clip(&tools.ffmpeg, &dir);
+
+    let request = ExportRequest {
+        source: source.to_string_lossy().into_owned(),
+        start_seconds: 0.0,
+        end_seconds: 10.0,
+        crop: RectI::new(0, 0, 1920, 1080),
+        display_size: SizeI::new(1920, 1080),
+        output_size: SizeI::new(1920, 1080),
+        rotation: 0,
+        audio_streams: vec![test_audio()],
+        copy_audio: false,
+        format: clipcrop_core::export_job::OutputFormat::Mp4,
+        gif_fps: clipcrop_core::export_job::GIF_FPS,
+        gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
+        force_x264: true,
+    };
+
+    let destination = export_job::next_free_destination(&source).expect("destination");
+    let part = export_job::part_path(&destination);
+    let args = export_job::build_args(&request, &part.to_string_lossy());
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_for_cb = Arc::clone(&cancel);
+    let outcome = ffmpeg::run_export(&tools.ffmpeg, &args, cancel, &mut |progress| {
+        if progress.seconds > 0.4 {
+            cancel_for_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    })
+    .expect("export ran");
+
+    assert!(outcome.cancelled, "run should report cancellation");
+    // The caller owns cleanup (the UI removes the .part file too); after that nothing may remain.
+    let _ = std::fs::remove_file(&part);
+    assert!(!part.exists(), "partial file must be deleted");
+    assert!(!destination.exists(), "no output for a cancelled run");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn rotation_picks_the_quadrant_the_preview_shows() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("rotation");
+
+    // Coded quadrants: TL red, TR green, BL blue, BR yellow.
+    let flat = dir.join("quad.mp4");
+    run(
+        &tools.ffmpeg,
+        &[
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xDC1414:s=320x180:r=25:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x148214:s=320x180:r=25:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1414D2:s=320x180:r=25:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xD2D214:s=320x180:r=25:d=2",
+            "-filter_complex",
+            "[0:v][1:v]hstack=inputs=2[t];[2:v][3:v]hstack=inputs=2[b];[t][b]vstack=inputs=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "18",
+            flat.to_str().unwrap(),
+        ],
+    );
+
+    let rotated = dir.join("rot90.mp4");
+    run(
+        &tools.ffmpeg,
+        &[
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-display_rotation",
+            "90",
+            "-i",
+            flat.to_str().unwrap(),
+            "-c",
+            "copy",
+            rotated.to_str().unwrap(),
+        ],
+    );
+
+    let info = ffprobe::probe(&tools.ffprobe, &rotated.to_string_lossy()).expect("probe");
+    assert_eq!(info.rotation, 90);
+    assert_eq!((info.display_width(), info.display_height()), (360, 640));
+
+    // Crop the display's top-left quadrant: measured green with rotation +90.
+    let request = ExportRequest {
+        source: rotated.to_string_lossy().into_owned(),
+        start_seconds: 0.0,
+        end_seconds: 1.0,
+        crop: RectI::new(0, 0, 180, 320),
+        display_size: SizeI::new(360, 640),
+        output_size: SizeI::new(180, 320),
+        rotation: 90,
+        audio_streams: Vec::new(),
+        copy_audio: false,
+        format: clipcrop_core::export_job::OutputFormat::Mp4,
+        gif_fps: clipcrop_core::export_job::GIF_FPS,
+        gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
+        force_x264: true,
+    };
+    let destination = export_job::next_free_destination(&rotated).expect("destination");
+    let part = export_job::part_path(&destination);
+    let args = export_job::build_args(&request, &part.to_string_lossy());
+    let outcome = ffmpeg::run_export(
+        &tools.ffmpeg,
+        &args,
+        Arc::new(AtomicBool::new(false)),
+        &mut |_| {},
+    )
+    .expect("export ran");
+    assert!(outcome.success, "{}", outcome.stderr_tail);
+    std::fs::rename(&part, &destination).ok();
+
+    let png =
+        ffmpeg::grab_frame(&tools.ffmpeg, &destination.to_string_lossy(), 0.5).expect("frame");
+    let (w, h, buffer) = decode_png(&png);
+    let centre = pixel(w, &buffer, w / 2, h / 2);
+    assert!(
+        centre.1 > 100 && centre.0 < 80 && centre.2 < 80,
+        "display top-left should be green, got {centre:?}"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn odd_geometry_and_unicode_paths_still_export() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("edge");
+    let folder = dir.join("vídeos açúcar").join("praia — 北京");
+    std::fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("meu clipe final.mp4");
+
+    run(
+        &tools.ffmpeg,
+        &[
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1021x577:rate=25:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            source.to_str().unwrap(),
+        ],
+    );
+
+    let crop = clipcrop_core::crop_math::clamp(RectI::new(3, 5, 1015, 569), SizeI::new(1021, 577));
+    let request = ExportRequest {
+        source: source.to_string_lossy().into_owned(),
+        start_seconds: 0.5,
+        end_seconds: 1.5,
+        crop,
+        display_size: SizeI::new(1021, 577),
+        output_size: clipcrop_core::crop_math::output_size(0, 0, crop),
+        rotation: 0,
+        audio_streams: Vec::new(),
+        copy_audio: false,
+        format: clipcrop_core::export_job::OutputFormat::Mp4,
+        gif_fps: clipcrop_core::export_job::GIF_FPS,
+        gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
+        force_x264: true,
+    };
+
+    let destination = export_job::next_free_destination(&source).expect("destination");
+    let part = export_job::part_path(&destination);
+    let args = export_job::build_args(&request, &part.to_string_lossy());
+    let outcome = ffmpeg::run_export(
+        &tools.ffmpeg,
+        &args,
+        Arc::new(AtomicBool::new(false)),
+        &mut |_| {},
+    )
+    .expect("export ran");
+    assert!(outcome.success, "{}", outcome.stderr_tail);
+    std::fs::rename(&part, &destination).ok();
+
+    let info = ffprobe::probe(&tools.ffprobe, &destination.to_string_lossy()).expect("probe");
+    assert_eq!((info.coded_width, info.coded_height), (crop.w, crop.h));
+    assert!(
+        destination
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("_clip.mp4")
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

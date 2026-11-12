@@ -1,0 +1,53 @@
+//! ClipCrop — Tauri build. GUI by default, plus headless modes for diagnostics.
+
+// Release builds are GUI-subsystem: no console window may appear when launched from Explorer.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::process::ExitCode;
+
+use clipcrop_tauri::{run, selftest, write_icon};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "--write-icon") {
+        let path = args
+            .iter()
+            .position(|a| a == "--write-icon")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| "icons/icon.ico".into());
+        return ExitCode::from(write_icon(&path) as u8);
+    }
+
+    if args.iter().any(|a| a == "--selftest") {
+        let clip = args.iter().find(|a| !a.starts_with("--")).cloned();
+        return ExitCode::from(selftest(clip) as u8);
+    }
+
+    if args.iter().any(|a| a == "--install-shell") || args.iter().any(|a| a == "--uninstall-shell") {
+        let install = args.iter().any(|a| a == "--install-shell");
+        return match clipcrop_tauri::set_shell(install) {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("shell setup failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    // `--uitest <clip>`: opens the window hidden, drives the real frontend, prints and exits.
+    let uitest = args.iter().any(|a| a == "--uitest");
+    let startup = args.iter().find(|a| !a.starts_with("--")).cloned();
+
+    match run(uitest, startup) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::FAILURE
+        }
+    }
+}

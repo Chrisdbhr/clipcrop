@@ -1,0 +1,421 @@
+//! Tauri commands: the bridge between the webview and `clipcrop-core`.
+//!
+//! The frontend owns the UI (video element, crop overlay, timeline, inputs); Rust owns ffmpeg.
+//! All media work goes through `clipcrop-core`, the same crate the GPUI build uses.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use clipcrop_core::crop_math::{self as cm, RectI, SizeI};
+use clipcrop_core::export_job::{self, ExportRequest, OutputFormat};
+use clipcrop_core::ffmpeg::{self, Tools};
+use clipcrop_core::ffprobe::{self, AudioStream, MediaInfo};
+use clipcrop_core::{job, logging, shell};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, State};
+
+/// What the frontend needs to know about the machine.
+#[derive(Serialize)]
+pub struct AppInfo {
+    pub ffmpeg: String,
+    pub ffprobe: String,
+    pub nvenc: bool,
+    pub log_path: String,
+    pub version: String,
+}
+
+/// Everything shared between commands.
+pub struct AppState {
+    pub tools: Result<Tools, String>,
+    pub nvenc: bool,
+    pub cancel: Arc<AtomicBool>,
+    pub log_path: String,
+    /// Reports collected by `--uitest`, printed when the check finishes.
+    pub reports: std::sync::Mutex<Vec<String>>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        let log_path = logging::init(log::LevelFilter::Info)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let tools = ffmpeg::resolve_tools().map_err(|missing| {
+            format!(
+                "{} não encontrado no PATH. Instale o ffmpeg (https://www.gyan.dev/ffmpeg/builds/) e reabra.",
+                missing.describe()
+            )
+        });
+
+        let nvenc = match &tools {
+            Ok(tools) => ffmpeg::detect_nvenc(&tools.ffmpeg),
+            Err(_) => false,
+        };
+        log::info!("tools ok, nvenc={nvenc}");
+
+        Self {
+            tools,
+            nvenc,
+            cancel: Arc::new(AtomicBool::new(false)),
+            log_path,
+            reports: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn tools(&self) -> Result<Tools, String> {
+        self.tools.clone()
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[tauri::command]
+pub fn app_info(state: State<'_, AppState>) -> AppInfo {
+    let (ffmpeg, ffprobe) = match &state.tools {
+        Ok(tools) => (
+            tools.ffmpeg.to_string_lossy().into_owned(),
+            tools.ffprobe.to_string_lossy().into_owned(),
+        ),
+        Err(_) => (String::new(), String::new()),
+    };
+
+    AppInfo {
+        ffmpeg,
+        ffprobe,
+        nvenc: state.nvenc,
+        log_path: state.log_path.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
+/// Media info shaped for the webview (camelCase, display size precomputed).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaDto {
+    pub path: String,
+    pub coded_width: i32,
+    pub coded_height: i32,
+    pub display_width: i32,
+    pub display_height: i32,
+    pub rotation: i32,
+    pub fps: f64,
+    pub duration: f64,
+    pub video_codec: String,
+    pub pixel_format: String,
+    pub format_name: String,
+    pub has_audio: bool,
+    pub audio_codec: String,
+    /// Every audio track, so the frontend can show and forward all of them.
+    pub audio_streams: Vec<AudioStream>,
+}
+
+impl From<MediaInfo> for MediaDto {
+    fn from(info: MediaInfo) -> Self {
+        let display = info.display_size();
+        Self {
+            path: info.path,
+            coded_width: info.coded_width,
+            coded_height: info.coded_height,
+            display_width: display.w,
+            display_height: display.h,
+            rotation: info.rotation,
+            fps: info.fps,
+            duration: info.duration,
+            video_codec: info.video_codec,
+            pixel_format: info.pixel_format,
+            format_name: info.format_name,
+            has_audio: info.has_audio,
+            audio_codec: info.audio_codec,
+            audio_streams: info.audio_streams,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn probe(state: State<'_, AppState>, path: String) -> Result<MediaDto, String> {
+    let tools = state.tools()?;
+    if !ffprobe::is_supported(&path) {
+        return Err(format!("Extensão não suportada: {path}"));
+    }
+    log::info!("probe {path}");
+    let info = ffprobe::probe(&tools.ffprobe, &path)?;
+    log::info!(
+        "probe ok: {}x{} rot={} fps={:.3} dur={:.3} codec={} audio={}",
+        info.display_width(),
+        info.display_height(),
+        info.rotation,
+        info.fps,
+        info.duration,
+        info.video_codec,
+        info.has_audio
+    );
+    Ok(info.into())
+}
+
+/// Payload the frontend sends to start an export.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPayload {
+    pub source: String,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub crop: RectI,
+    pub display_width: i32,
+    pub display_height: i32,
+    pub rotation: i32,
+    /// Every audio track of the source (from `probe`); all of them are kept.
+    #[serde(default)]
+    pub audio_streams: Vec<AudioStream>,
+    pub copy_audio: bool,
+    /// "mp4" (default) or "gif".
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub gif_fps: Option<u32>,
+    #[serde(default)]
+    pub gif_max_width: Option<i32>,
+}
+
+#[derive(Clone, Serialize)]
+struct ProgressEvent {
+    percent: f32,
+    seconds: f64,
+    speed: f64,
+}
+
+#[derive(Clone, Serialize)]
+struct DoneEvent {
+    ok: bool,
+    cancelled: bool,
+    path: String,
+    error: String,
+    used_cpu: bool,
+}
+
+/// Starts the export in a background thread and returns the destination path immediately.
+#[tauri::command]
+pub fn start_export(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: ExportPayload,
+) -> Result<String, String> {
+    let tools = state.tools()?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.cancel.store(false, Ordering::Relaxed);
+
+    // The command holds `State`, so clone what the thread needs.
+    let cancel_for_thread = Arc::clone(&cancel);
+    let cancel_slot = Arc::clone(&state.cancel);
+    let nvenc = state.nvenc;
+
+    let format = match payload.format.as_deref() {
+        Some("gif") => OutputFormat::Gif,
+        _ => OutputFormat::Mp4,
+    };
+
+    let destination = export_job::next_free_destination_for(
+        std::path::Path::new(&payload.source),
+        format.extension(),
+    )?;
+    let part = export_job::part_path(&destination);
+
+    let request = ExportRequest {
+        source: payload.source.clone(),
+        start_seconds: payload.start_seconds,
+        end_seconds: payload.end_seconds,
+        crop: payload.crop,
+        display_size: SizeI::new(payload.display_width, payload.display_height),
+        output_size: cm::output_size(0, 0, payload.crop),
+        rotation: payload.rotation,
+        audio_streams: payload.audio_streams.clone(),
+        copy_audio: payload.copy_audio,
+        // GIF has no GPU path and no audio.
+        force_x264: !nvenc || format == OutputFormat::Gif,
+        format,
+        gif_fps: payload.gif_fps.unwrap_or(export_job::GIF_FPS),
+        gif_max_width: payload.gif_max_width.unwrap_or(export_job::GIF_MAX_WIDTH),
+    };
+
+    log::info!(
+        "export start {:?} {:.3}..{:.3} crop={}x{}@ {},{} out={}x{} audio_tracks={} -> {}",
+        request.format,
+        request.start_seconds,
+        request.end_seconds,
+        request.crop.w,
+        request.crop.h,
+        request.crop.x,
+        request.crop.y,
+        request.output_size.w,
+        request.output_size.h,
+        request.audio_streams.len(),
+        destination.display()
+    );
+
+    let selection = request.duration().max(0.001);
+    let destination_for_thread = destination.clone();
+    let part_for_thread = part.clone();
+
+    std::thread::spawn(move || {
+        // Mirror the request's cancel flag into the shared slot so `cancel_export` can reach it.
+        let watch = {
+            let cancel_slot = Arc::clone(&cancel_slot);
+            let cancel_for_thread = Arc::clone(&cancel_for_thread);
+            std::thread::spawn(move || {
+                while !cancel_for_thread.load(Ordering::Relaxed) {
+                    if cancel_slot.load(Ordering::Relaxed) {
+                        cancel_for_thread.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            })
+        };
+
+        let run = |request: &ExportRequest| {
+            let args = export_job::build_args(request, &part_for_thread.to_string_lossy());
+            let app = app.clone();
+            let mut on_progress = move |p: ffmpeg::Progress| {
+                let percent = ((p.seconds / selection) * 100.0).clamp(0.0, 100.0) as f32;
+                let _ = app.emit(
+                    "export-progress",
+                    ProgressEvent {
+                        percent,
+                        seconds: p.seconds,
+                        speed: p.speed,
+                    },
+                );
+            };
+            ffmpeg::run_export(&tools.ffmpeg, &args, Arc::clone(&cancel_for_thread), &mut on_progress)
+        };
+
+        let mut used_cpu = request.force_x264;
+        let mut outcome = run(&request);
+
+        if let Ok(result) = &outcome
+            && !result.success
+            && !result.cancelled
+            && !request.force_x264
+        {
+            log::warn!(
+                "nvenc failed ({}), retrying with libx264: {}",
+                result.exit_code,
+                result.stderr_tail.lines().next().unwrap_or("")
+            );
+            used_cpu = true;
+            let retry = ExportRequest {
+                force_x264: true,
+                ..request.clone()
+            };
+            outcome = run(&retry);
+        }
+
+        let result = outcome.unwrap_or(ffmpeg::ExportOutcome {
+            success: false,
+            cancelled: false,
+            exit_code: -1,
+            stderr_tail: "ffmpeg could not be started".into(),
+        });
+
+        let done = if result.success {
+            let _ = std::fs::rename(&part_for_thread, &destination_for_thread);
+            log::info!("export ok -> {}", destination_for_thread.display());
+            DoneEvent {
+                ok: true,
+                cancelled: false,
+                path: destination_for_thread.to_string_lossy().into_owned(),
+                error: String::new(),
+                used_cpu,
+            }
+        } else {
+            let _ = std::fs::remove_file(&part_for_thread);
+            let error = result.stderr_tail.lines().next().unwrap_or("").to_string();
+            log::error!(
+                "export failed: cancelled={} exit={} {error}",
+                result.cancelled,
+                result.exit_code
+            );
+            DoneEvent {
+                ok: false,
+                cancelled: result.cancelled,
+                path: String::new(),
+                error,
+                used_cpu,
+            }
+        };
+
+        let _ = app.emit("export-done", done);
+        cancel_for_thread.store(true, Ordering::Relaxed);
+        let _ = watch.join();
+    });
+
+    Ok(destination.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn cancel_export(state: State<'_, AppState>) {
+    log::info!("cancel requested");
+    state.cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub fn set_shell(enabled: bool) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe.to_string_lossy().into_owned();
+
+    if enabled {
+        shell::install(&exe, "Editar com ClipCrop", shell::DEFAULT_ROOT)?;
+        log::info!("shell verb installed");
+        Ok("Menu do botão direito ativado.".into())
+    } else {
+        shell::uninstall(shell::DEFAULT_ROOT)?;
+        log::info!("shell verb removed");
+        Ok("Menu do botão direito removido.".into())
+    }
+}
+
+#[tauri::command]
+pub fn shell_installed() -> bool {
+    shell::is_installed(shell::DEFAULT_ROOT)
+}
+
+/// Collects one line of diagnostics from the webview (`--uitest`).
+#[tauri::command]
+pub fn report(state: State<'_, AppState>, msg: String) {
+    log::info!("uitest: {msg}");
+    if let Ok(mut reports) = state.reports.lock() {
+        reports.push(msg);
+    }
+}
+
+/// Ends a `--uitest` run: prints what the webview reported and exits.
+#[tauri::command]
+pub fn uitest_done(app: AppHandle, state: State<'_, AppState>, failed: bool) {
+    let reports = state
+        .reports
+        .lock()
+        .map(|r| r.clone())
+        .unwrap_or_default();
+
+    println!("ClipCrop (Tauri) uitest");
+    for line in &reports {
+        println!("REPORT {line}");
+    }
+    println!("result: {}", if failed { "FAIL" } else { "PASS" });
+
+    let alive = job::active_processes();
+    println!("child processes alive at end: {alive}");
+
+    let exit = if failed || alive > 0 { 1 } else { 0 };
+
+    // A diagnostic run must terminate deterministically: ask Tauri to close, then make sure the
+    // process really ends even if a webview child keeps the loop alive.
+    app.exit(exit);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::process::exit(exit);
+    });
+}
