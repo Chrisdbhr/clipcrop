@@ -1,8 +1,4 @@
-<p align="center">
-  <img src="docs/logo.png" alt="ClipCrop" width="128">
-</p>
-
-# ClipCrop
+# <img src="docs/logo.png" alt="ClipCrop" width="32"> ClipCrop
 
 Cut one range out of a video, crop a rectangle, save the result next to the source. ffmpeg does the encoding.
 
