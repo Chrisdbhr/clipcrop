@@ -8,6 +8,13 @@ on:
 permissions:
   contents: write
 
+# A new push supersedes the one before it: the older run is cancelled mid-flight so a release
+# never races a newer commit. The badge commit pushed by this workflow uses GITHUB_TOKEN, which
+# does not trigger workflows, so it cannot cancel itself.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: windows-latest
