@@ -21,6 +21,17 @@ Save writes `<name>_clip.mp4` beside the source and never overwrites. The GIF bu
 
 The MP4 uses H.264 High profile in yuv420p with faststart. Every audio track is kept: the probe lists them all and each one is mapped, re-encoded to AAC-LC when the source codec is not safe inside MP4 (AC3, DTS, Opus, Vorbis). Language tags survive. A three track file comes out with three tracks.
 
+## Releases
+
+Every push to `main` runs the tests, works out the next version from the commit messages, and publishes a release with generated notes:
+
+- `feat: ...` bumps the minor version
+- `fix: ...` and any other prefix bump the patch version, so every commit ships
+- `!` or `BREAKING CHANGE` bumps the major version
+- `[skip release]` in the message skips the release
+
+The badge at the top is updated by the same job. Pull requests run the tests only.
+
 ## Requirements
 
 - ffmpeg and ffprobe on PATH.

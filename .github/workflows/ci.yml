@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ffmpeg
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding ascii
+          & ffmpeg -version | Select-Object -First 1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            shared
+            tauri
+
+      - name: Test the core
+        run: cargo test --manifest-path shared/Cargo.toml
+
+      - name: Clippy
+        run: cargo clippy --manifest-path shared/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build the app
+        run: cargo build --release --manifest-path tauri/Cargo.toml

@@ -147,6 +147,11 @@ fn assert_content(colour: (u8, u8, u8), where_: &str) {
 #[test]
 fn golden_export_nvenc_has_geometry_duration_crop_and_no_bars() {
     let Some(tools) = tools() else { return };
+    // CI runners have no GPU: the NVENC path is only meaningful where the encoder works.
+    if !ffmpeg::detect_nvenc(&tools.ffmpeg) {
+        eprintln!("skipping: no NVENC on this machine");
+        return;
+    }
     let dir = temp_dir("nvenc");
     let source = golden_clip(&tools.ffmpeg, &dir);
 
