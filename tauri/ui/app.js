@@ -491,6 +491,51 @@ function renderTimeline() {
   renderSubtitlePreview();
 }
 
+/** Compact length for a band: milliseconds are kept, the rest is trimmed. */
+function shortDuration(seconds) {
+  const total = Math.max(0, Math.round(seconds * 1000));
+  const ms = total % 1000;
+  const totalSeconds = Math.floor(total / 1000);
+  const sec = totalSeconds % 60;
+  const min = Math.floor(totalSeconds / 60) % 60;
+  const hour = Math.floor(totalSeconds / 3600);
+
+  if (hour > 0) {
+    return `${hour}:${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+  }
+  if (min > 0) {
+    return `${min}:${String(sec).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+  }
+  return `${sec}.${String(ms).padStart(3, '0')}s`;
+}
+
+/**
+ * Colour hint for a clip length, in seconds.
+ *
+ * These are editorial suggestions for vertical feeds, not platform limits: YouTube Shorts accepts
+ * up to 180 s, Instagram Reels 3 min and TikTok 10 min. A Short that runs long is still valid, it
+ * just competes worse. Change the numbers here to move the thresholds.
+ */
+const LENGTH_WARN = 30;
+const LENGTH_LONG = 60;
+const LENGTH_OVER = 90;
+
+function lengthClass(seconds) {
+  if (seconds > LENGTH_OVER) return 'over';
+  if (seconds > LENGTH_LONG) return 'long';
+  if (seconds > LENGTH_WARN) return 'warn';
+  return '';
+}
+
+/** Applies the length colour to one band and writes its label. */
+function decorateBand(node, seconds, width, labelRoom) {
+  node.classList.toggle('warn', seconds > LENGTH_WARN && seconds <= LENGTH_LONG);
+  node.classList.toggle('long', seconds > LENGTH_LONG && seconds <= LENGTH_OVER);
+  node.classList.toggle('over', seconds > LENGTH_OVER);
+  node.querySelector('.band-label').textContent =
+    width >= labelRoom ? shortDuration(seconds) : '';
+}
+
 /** One band per area, plus the one being drawn with Shift+drag. */
 function renderBands(toPx) {
   const drawing = state.drag && state.drag.kind === 'areaDrag' ? state.drag : null;
@@ -500,25 +545,33 @@ function renderBands(toPx) {
   while (bands.children.length < total) {
     const node = document.createElement('div');
     node.className = 'band';
+    node.appendChild(document.createElement('span')).className = 'band-label';
     bands.appendChild(node);
   }
+
+  // Below this the label would be clipped, so it is simply left out.
+  const labelRoom = 46;
 
   state.areas.forEach((a, index) => {
     const node = bands.children[index];
     node.classList.toggle('active', index === state.active);
     node.classList.remove('drawing');
+    const width = Math.max(1, toPx(a.trimOut) - toPx(a.trimIn));
     node.style.left = `${10 + toPx(a.trimIn)}px`;
-    node.style.width = `${Math.max(1, toPx(a.trimOut) - toPx(a.trimIn))}px`;
+    node.style.width = `${width}px`;
+    decorateBand(node, a.trimOut - a.trimIn, width, labelRoom);
   });
 
   if (drawing) {
     const node = bands.children[total - 1];
     const from = Math.min(drawing.startTime, drawing.endTime);
     const to = Math.max(drawing.startTime, drawing.endTime);
+    const width = Math.max(1, toPx(to) - toPx(from));
     node.classList.add('drawing');
     node.classList.remove('active');
     node.style.left = `${10 + toPx(from)}px`;
-    node.style.width = `${Math.max(1, toPx(to) - toPx(from))}px`;
+    node.style.width = `${width}px`;
+    decorateBand(node, to - from, width, labelRoom);
   }
 }
 
@@ -548,7 +601,7 @@ function subtitlesStale() {
 
 const HINTS = {
   video: 'Bordas: padrão cresce pelo centro · Alt ancora a borda · Shift trava a proporção · Shift+arraste cria área · Ctrl+clique apaga · R volta ao 9:16',
-  timeline: 'Dentro da área: esquerda define o início, direita o fim · fora dela estica a borda · Shift+arraste cria área · Ctrl+clique apaga · meio só move o cursor',
+  timeline: 'Dentro da área: esquerda define o início, direita o fim · fora dela estica a borda · Shift+arraste cria área · Ctrl+clique apaga · meio move só o cursor e toca ao soltar',
 };
 
 function renderHint() {
@@ -1158,9 +1211,9 @@ function onTimelinePointerDown(event) {
     return;
   }
 
-  // 4. Middle click only moves the playhead.
+  // 4. Middle click only moves the playhead, and plays from there on release.
   if (event.button === 1) {
-    state.drag = { kind: 'scrub' };
+    state.drag = { kind: 'scrub', autoPlay: true };
     try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
     requestSeek(t);
     return;
@@ -1239,11 +1292,14 @@ function onTimelinePointerUp(event) {
   renderFields();
 
   // Releasing a marker plays what it just marked: from the new start, or the last couple of
-  // seconds before the new end, so the cut frame is seen and heard.
+  // seconds before the new end, so the cut frame is seen and heard. A middle-drag leaves the
+  // area alone, so it plays from wherever the cursor was dropped.
   if (drag.autoPlay && drag.kind === 'trimIn') {
     startPlayback(state.trimIn);
   } else if (drag.autoPlay && drag.kind === 'trimOut') {
     startPlayback(Math.max(state.trimIn, state.trimOut - 2));
+  } else if (drag.autoPlay && drag.kind === 'scrub') {
+    startPlayback(state.playhead);
   } else {
     renderAll();
   }
@@ -1965,6 +2021,52 @@ async function runSelfTest(clip) {
       `area2.out=${state.areas[1].trimOut.toFixed(3)}`);
     fire('pointerup', 2, at(0.9));
     stopPlayback();
+
+    // Middle click moves only the playhead — inside an area — and plays from there on release.
+    state.areas = [areaA(), areaB()];
+    state.active = 0;
+    renderAll();
+    stopPlayback();
+    const middleIn = state.areas[0].trimIn;
+    const middleOut = state.areas[0].trimOut;
+    fire('pointerdown', 1, at(0.3));
+    await check('middle click keeps the area untouched',
+      state.areas[0].trimIn === middleIn && state.areas[0].trimOut === middleOut
+        && Math.abs(state.playhead - media.duration * 0.3) < 0.2,
+      `in=${state.areas[0].trimIn.toFixed(3)} head=${state.playhead.toFixed(3)}`);
+    fire('pointerup', 1, at(0.3));
+    await new Promise((r) => setTimeout(r, 200));
+    await check('middle release plays from the cursor',
+      state.playing && Math.abs(video.currentTime - media.duration * 0.3) < 0.4,
+      `playing=${state.playing} t=${video.currentTime.toFixed(2)}`);
+    stopPlayback();
+
+    // Each band carries its own length, milliseconds included.
+    const bandLabel = bands.querySelector('.band-label');
+    const expectedLength = state.areas[0].trimOut - state.areas[0].trimIn;
+    await check('band shows the clip length',
+      !!bandLabel && bandLabel.textContent === shortDuration(expectedLength)
+        && /\d\.\d{3}s$/.test(bandLabel.textContent),
+      `text="${bandLabel && bandLabel.textContent}" expected=${shortDuration(expectedLength)}`);
+
+    // Length colours: 30 s, 60 s and 90 s are the thresholds.
+    await check('length colours follow the limits',
+      lengthClass(20) === '' && lengthClass(30) === ''
+        && lengthClass(31) === 'warn' && lengthClass(60) === 'warn'
+        && lengthClass(61) === 'long' && lengthClass(90) === 'long'
+        && lengthClass(91) === 'over',
+      [20, 30, 31, 60, 61, 90, 91].map((s) => `${s}:${lengthClass(s) || 'ok'}`).join(' '));
+
+    const keepIn = state.areas[0].trimIn;
+    const keepOut = state.areas[0].trimOut;
+    state.areas[0].trimOut = keepIn + 95;
+    renderAll();
+    const overBand = bands.children[0];
+    await check('a band over 90 s turns red',
+      overBand.classList.contains('over') && !overBand.classList.contains('warn'),
+      `class="${overBand.className}"`);
+    state.areas[0].trimOut = keepOut;
+    renderAll();
 
     const areasBefore = state.areas.length;
     fire('pointerdown', 0, at(0.3), { shiftKey: true });

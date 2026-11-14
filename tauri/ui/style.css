@@ -266,23 +266,49 @@ button.active { outline: 1px solid var(--accent); }
 }
 
 .band {
+  --band: 79, 155, 224;
   position: absolute;
   top: 50%;
-  height: 10px;
-  margin-top: -5px;
-  border-radius: 2px;
-  background: rgba(79, 155, 224, 0.45);
-  border-top: 1px solid rgba(79, 155, 224, 0.7);
-  border-bottom: 1px solid rgba(79, 155, 224, 0.7);
+  height: 18px;
+  margin-top: -9px;
+  border-radius: 3px;
+  background: rgba(var(--band), 0.5);
+  border-top: 1px solid rgba(var(--band), 0.85);
+  border-bottom: 1px solid rgba(var(--band), 0.85);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+/* Length hints: a clip that runs long competes worse in a vertical feed. */
+.band.warn { --band: 226, 200, 64; }
+.band.long { --band: 226, 140, 48; }
+.band.over { --band: 214, 68, 68; }
+
+.band-label {
+  font-size: 10px;
+  line-height: 1;
+  color: #fff;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+  pointer-events: none;
+}
+
+/* Yellow and orange are light: dark text reads better there. */
+.band.warn .band-label,
+.band.long .band-label {
+  color: #1c1c1c;
+  text-shadow: none;
 }
 
 .band.active {
-  background: var(--accent);
-  border-color: #9ccbf5;
+  background: rgb(var(--band));
+  border-color: #fff;
 }
 
 .band.drawing {
-  background: rgba(79, 155, 224, 0.25);
   border: 1px dashed var(--accent);
 }
 

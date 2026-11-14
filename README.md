@@ -21,6 +21,8 @@ An area is a rectangle plus its own time range. Save renders **every area, in ti
 - Left click outside an area moves the nearest area's start to the click; right click does the same for its end.
 - `N` adds an area after the active one, `Tab` cycles, `1`–`9` jump straight to one, `Delete` removes the active one.
 
+Each band shows its own length, milliseconds included, and changes colour as it grows: **yellow** past 30 s, **orange** past 60 s, **red** past 90 s. These are suggestions for vertical feeds, not platform limits — YouTube Shorts accepts up to 180 s, Instagram Reels 3 min and TikTok 10 min. The thresholds live in `LENGTH_WARN`, `LENGTH_LONG` and `LENGTH_OVER` in `ui/app.js`.
+
 ### Crop
 
 - Drag a handle to resize. The default grows the rectangle **from its centre**; holding **Alt** anchors the opposite edge instead.
