@@ -21,18 +21,7 @@
       <button id="btnTranscribe" title="Transcreve a área ativa com faster-whisper" disabled>Transcrever</button>
       <button id="btnCancel" class="danger" hidden>Cancelar</button>
       <span id="encoder" class="muted">…</span>
-      <div id="settingsWrap">
-        <button id="btnSettings" class="icon" title="Configurações">⚙</button>
-        <div id="settingsMenu" hidden>
-          <strong>Configurações</strong>
-          <label class="check">
-            <input type="checkbox" id="chkShell"> Menu do Windows
-          </label>
-          <span class="muted small">Adiciona “Editar com ClipCrop” ao botão direito do Explorador.</span>
-          <span class="sep"></span>
-          <span class="muted small" id="settingsInfo"></span>
-        </div>
-      </div>
+      <button id="btnSettings" class="icon" title="Configurações">⚙</button>
     </div>
 
     <div id="stage" title="Área ativa: arraste as bordas para recortar">
@@ -104,6 +93,21 @@
     <div id="status">
       <span id="statusText">Pronto.</span>
       <span id="hintKeys" class="ok"></span>
+    </div>
+  </div>
+
+  <div id="settingsOverlay" hidden>
+    <div id="settingsMenu" role="dialog" aria-label="Configurações">
+      <div class="dialog-head">
+        <strong>Configurações</strong>
+        <button id="btnSettingsClose" class="icon" title="Fechar (Esc)">✕</button>
+      </div>
+      <label class="check">
+        <input type="checkbox" id="chkShell"> Menu do Windows
+      </label>
+      <span class="muted small">Adiciona “Editar com ClipCrop” ao botão direito do Explorador.</span>
+      <span class="sep"></span>
+      <span class="muted small" id="settingsInfo"></span>
     </div>
   </div>
 

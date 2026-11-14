@@ -90,7 +90,9 @@ const ui = {
   next: el('btnNext'),
   reset: el('btnReset'),
   settings: el('btnSettings'),
+  settingsOverlay: el('settingsOverlay'),
   settingsMenu: el('settingsMenu'),
+  settingsClose: el('btnSettingsClose'),
   settingsInfo: el('settingsInfo'),
   shell: el('chkShell'),
   save: el('btnSave'),
@@ -546,7 +548,7 @@ function subtitlesStale() {
 
 const HINTS = {
   video: 'Bordas: padrão cresce pelo centro · Alt ancora a borda · Shift trava a proporção · Shift+arraste cria área · Ctrl+clique apaga · R volta ao 9:16',
-  timeline: 'Esquerda define o início · direita o fim · Shift+arraste cria área · clique numa área toca ela · Ctrl+clique apaga · meio só move o cursor',
+  timeline: 'Dentro da área: esquerda define o início, direita o fim · fora dela estica a borda · Shift+arraste cria área · Ctrl+clique apaga · meio só move o cursor',
 };
 
 function renderHint() {
@@ -1164,17 +1166,15 @@ function onTimelinePointerDown(event) {
     return;
   }
 
-  // 5. Inside an area: left scrubs, right selects it and plays.
+  // 5. Inside an area: left sets its start, right sets its end — of that area, not the active one.
   const hit = areaAt(t);
   if (hit >= 0) {
     activateArea(hit);
-    if (event.button === 2) {
-      startPlayback(state.areas[hit].trimIn);
-      return;
-    }
-    state.drag = { kind: 'scrub' };
+    const kind = event.button === 2 ? 'trimOut' : 'trimIn';
+    state.drag = { kind, autoPlay: true };
     try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
-    requestSeek(t);
+    beginEdit();
+    applyTrim(kind, t);
     return;
   }
 
@@ -1564,14 +1564,16 @@ async function wire() {
     await invoke('cancel_export');
   });
 
-  // Settings: a small popover, closed by clicking anywhere else.
-  ui.settings.addEventListener('click', (event) => {
-    event.stopPropagation();
-    ui.settingsMenu.hidden = !ui.settingsMenu.hidden;
+  // Settings: a centred dialog, closed by the ✕, a click on the backdrop or Escape.
+  const closeSettings = () => { ui.settingsOverlay.hidden = true; };
+  ui.settings.addEventListener('click', () => {
+    ui.settingsOverlay.hidden = !ui.settingsOverlay.hidden;
   });
-  ui.settingsMenu.addEventListener('pointerdown', (event) => event.stopPropagation());
+  ui.settingsClose.addEventListener('click', closeSettings);
+  ui.settingsOverlay.addEventListener('pointerdown', (event) => {
+    if (event.target === ui.settingsOverlay) closeSettings();
+  });
   ui.shell.addEventListener('change', () => setShell(ui.shell.checked));
-  document.addEventListener('pointerdown', () => { ui.settingsMenu.hidden = true; });
   ui.subtitleMode.addEventListener('change', () => { renderFields(); renderSubtitlePreview(); });
 
   for (const input of [ui.txtX, ui.txtY, ui.txtW, ui.txtH]) {
@@ -1685,7 +1687,7 @@ async function wire() {
         cycleArea(shift ? -1 : 1);
         break;
       case 'Escape':
-        ui.settingsMenu.hidden = true;
+        ui.settingsOverlay.hidden = true;
         break;
       default:
         // 1..9 jump straight to an area.
@@ -1908,38 +1910,59 @@ async function runSelfTest(clip) {
       ...modifiers,
     }));
 
-    // One area covering the middle of the clip, so "outside" exists on both sides.
-    state.areas = [{
+    // Two areas with a gap, so "inside" and "outside" are both unambiguous.
+    const areaA = () => ({
       id: 1,
       crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
       trimIn: media.duration * 0.2,
+      trimOut: media.duration * 0.4,
+      subtitles: null,
+    });
+    const areaB = () => ({
+      id: 2,
+      crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+      trimIn: media.duration * 0.6,
       trimOut: media.duration * 0.8,
       subtitles: null,
-    }];
+    });
+    state.areas = [areaA(), areaB()];
     state.active = 0;
     renderAll();
 
-    const inBefore = state.trimIn;
-    const outBefore = state.trimOut;
-    fire('pointerdown', 0, at(0.5));
-    await check('click inside an area only scrubs',
-      state.trimIn === inBefore && state.trimOut === outBefore
-        && Math.abs(state.playhead - media.duration * 0.5) < 0.2,
-      `in=${state.trimIn.toFixed(3)} out=${state.trimOut.toFixed(3)} head=${state.playhead.toFixed(3)}`);
-    fire('pointerup', 0, at(0.5));
+    // Left inside the second area edits that area, not the active one.
+    fire('pointerdown', 0, at(0.7));
+    await check('left inside an area sets its start',
+      Math.abs(state.areas[1].trimIn - media.duration * 0.7) < 0.2
+        && Math.abs(state.areas[0].trimIn - media.duration * 0.2) < 0.02,
+      `area2.in=${state.areas[1].trimIn.toFixed(3)} area1.in=${state.areas[0].trimIn.toFixed(3)}`);
+    await check('clicking an area makes it active', state.active === 1,
+      `active=${state.active + 1}/${state.areas.length}`);
+    fire('pointerup', 0, at(0.7));
     stopPlayback();
+
+    fire('pointerdown', 2, at(0.75));
+    await check('right inside an area sets its end',
+      Math.abs(state.areas[1].trimOut - media.duration * 0.75) < 0.2,
+      `area2.out=${state.areas[1].trimOut.toFixed(3)}`);
+    fire('pointerup', 2, at(0.75));
+    stopPlayback();
+
+    // Outside the areas, the nearest one grows to include the click.
+    state.areas = [areaA(), areaB()];
+    state.active = 0;
+    renderAll();
 
     fire('pointerdown', 0, at(0.1));
     await check('click left of an area moves its start',
-      Math.abs(state.trimIn - media.duration * 0.1) < 0.2,
-      `in=${state.trimIn.toFixed(3)}`);
+      Math.abs(state.areas[0].trimIn - media.duration * 0.1) < 0.2,
+      `area1.in=${state.areas[0].trimIn.toFixed(3)}`);
     fire('pointerup', 0, at(0.1));
     stopPlayback();
 
     fire('pointerdown', 2, at(0.9));
     await check('right click right of an area moves its end',
-      Math.abs(state.trimOut - media.duration * 0.9) < 0.2,
-      `out=${state.trimOut.toFixed(3)}`);
+      Math.abs(state.areas[1].trimOut - media.duration * 0.9) < 0.2,
+      `area2.out=${state.areas[1].trimOut.toFixed(3)}`);
     fire('pointerup', 2, at(0.9));
     stopPlayback();
 
@@ -1961,7 +1984,7 @@ async function runSelfTest(clip) {
     state.areas = [state.areas[0]];
     state.active = 0;
     renderAll();
-    fire('pointerdown', 0, at(0.5), { ctrlKey: true });
+    fire('pointerdown', 0, at(0.2), { ctrlKey: true });
     await check('the last area survives ctrl+click', state.areas.length === 1,
       `areas=${state.areas.length}`);
 
@@ -2156,6 +2179,23 @@ async function runSelfTest(clip) {
       `display=${getComputedStyle(cropbox).display}`);
     await check('timeline visible', getComputedStyle(timeline).display !== 'none',
       `display=${getComputedStyle(timeline).display}`);
+
+    // Settings is a centred dialog, not a popover clipped by the toolbar's overflow.
+    await check('settings starts closed', ui.settingsOverlay.hidden === true);
+    ui.settings.click();
+    const dialogRect = ui.settingsMenu.getBoundingClientRect();
+    const centreX = (dialogRect.left + dialogRect.right) / 2;
+    const centreY = (dialogRect.top + dialogRect.bottom) / 2;
+    await check('settings opens centred',
+      ui.settingsOverlay.hidden === false
+        && dialogRect.width > 200
+        && Math.abs(centreX - window.innerWidth / 2) < 4
+        && Math.abs(centreY - window.innerHeight / 2) < 4,
+      `rect=${Math.round(dialogRect.left)},${Math.round(dialogRect.top)} `
+        + `${Math.round(dialogRect.width)}x${Math.round(dialogRect.height)} `
+        + `viewport=${window.innerWidth}x${window.innerHeight}`);
+    ui.settingsClose.click();
+    await check('settings closes', ui.settingsOverlay.hidden === true);
 
     // Exports: MP4 (all audio tracks preserved) and GIF. One listener feeds a queue so both runs
     // can be awaited without racing the event.
