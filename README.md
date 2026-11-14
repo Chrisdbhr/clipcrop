@@ -34,6 +34,7 @@ The strip under the timeline is a read-only summary, not a form: the active area
 ### Playback
 
 - Space plays the active area with sound. `I` and `O` set its start and end from the keyboard.
+- Playback loops inside the active area and keeps going until you press Space (or the Play button) to stop. Switching areas, exporting or transcribing pauses it and then resumes from the active area's start.
 - Ctrl+Z undoes, Ctrl+Y redoes — across areas, crops, ranges and the playhead.
 - Opening a clip starts playing. Releasing a start marker plays from the new start; releasing an end marker plays the last two seconds, so the cut frame is seen and heard.
 - After transcribing, playing with **queimada** selected draws the caption exactly where the export will burn it.

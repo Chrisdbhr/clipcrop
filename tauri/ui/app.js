@@ -38,6 +38,11 @@ const state = {
   ctrlDown: false,      // Ctrl held: a click on a band would delete it
   busy: false,
   playing: false,
+  // The picture keeps moving until the user presses stop: playback loops inside the active area
+  // and resumes after actions that pause it (switching areas, exporting, transcribing).
+  autoPlay: true,
+  // Bumped on every start, so a stale requestAnimationFrame loop cannot double up with a new one.
+  playToken: 0,
   drag: null,           // { kind, handle, startCrop, originX, originY, startTrim }
   guide: null,          // { rect, handle, centre, active } while resizing the crop
   lastCropPointer: null, // last pointer position during a crop drag, for modifier changes
@@ -741,6 +746,7 @@ async function openPath(path) {
     state.active = 0;
     state.nextAreaId = 2;
     state.playhead = 0;
+    state.autoPlay = true;
     resetHistory();
     populateAudio(media);
 
@@ -915,7 +921,7 @@ function toggleMute() {
 // ------------------------------------------------------------------ playback
 
 /**
- * Starts playback from `from` and stops at the selection end.
+ * Starts playback from `from` and loops at the selection end.
  *
  * `mutedFallback` is for actions the user just triggered: if the browser refuses audible playback
  * the picture still moves. Automatic playback passes false, because silent autoplay looks broken.
@@ -926,6 +932,9 @@ async function startPlayback(from, mutedFallback = true) {
     setStatus('Seleção curta demais para tocar.', true);
     return;
   }
+
+  state.autoPlay = true;
+  const token = ++state.playToken;
 
   // Jump and play without awaiting anything in between: the browser only allows audible playback
   // while the user gesture is still fresh.
@@ -964,30 +973,36 @@ async function startPlayback(from, mutedFallback = true) {
       return;
     }
   }
-  tickPlayback();
+  tickPlayback(token);
 }
 
 async function togglePlayback() {
   if (!state.media) return;
   if (state.playing) {
+    // This is the one action that means "stop": nothing resumes it automatically.
+    state.autoPlay = false;
     stopPlayback();
     return;
   }
   await startPlayback(state.trimIn);
 }
 
-function tickPlayback() {
-  if (!state.playing) return;
+function tickPlayback(token = state.playToken) {
+  if (!state.playing || token !== state.playToken) return;
   renderTimeline();
   if (video.currentTime >= state.trimOut - 1e-3) {
-    video.pause();
-    state.playing = false;
-    video.currentTime = state.trimOut;
-    setStatus('Parado.');
-    renderAll();
-    return;
+    // Loop inside the area: the picture only stops when the user says so.
+    video.currentTime = state.trimIn;
+    state.playhead = state.trimIn;
+    renderTimeline();
   }
-  requestAnimationFrame(tickPlayback);
+  requestAnimationFrame(() => tickPlayback(token));
+}
+
+/** Resumes from the active area's start when the user has not pressed stop. */
+function resumeIfAutoPlay() {
+  if (!state.autoPlay || !state.media || state.busy) return;
+  startPlayback(state.trimIn, false);
 }
 
 function stopPlayback() {
@@ -1291,7 +1306,7 @@ function onTimelinePointerDown(event) {
   // 5. Inside an area: left sets its start, right sets its end — of that area, not the active one.
   const hit = areaAt(t);
   if (hit >= 0) {
-    activateArea(hit);
+    activateArea(hit, false);
     const kind = event.button === 2 ? 'trimOut' : 'trimIn';
     state.drag = { kind, autoPlay: true };
     try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
@@ -1303,7 +1318,7 @@ function onTimelinePointerDown(event) {
   // 6. Outside every area: the nearest one grows to include the click.
   const nearest = nearestArea(t);
   if (nearest < 0) return;
-  activateArea(nearest);
+  activateArea(nearest, false);
   const target = state.areas[nearest];
   const kind = t < target.trimIn ? 'trimIn' : 'trimOut';
   state.drag = { kind, autoPlay: false };
@@ -1386,11 +1401,16 @@ function globalOutputSize() {
   return outputSize(orderedAreas()[0].crop);
 }
 
-function activateArea(index) {
+/**
+ * Makes another area active. `play` is false while a timeline drag is starting, so the click that
+ * selects an area does not fight the drag; the release starts playback instead.
+ */
+function activateArea(index, play = true) {
   if (index < 0 || index >= state.areas.length || index === state.active) return;
   stopPlayback();
   state.active = index;
   renderAll();
+  if (play) resumeIfAutoPlay();
 }
 
 function addArea(crop) {
@@ -1536,6 +1556,7 @@ async function transcribe() {
   } finally {
     state.busy = false;
     renderAll();
+    resumeIfAutoPlay();
   }
 }
 
@@ -1719,6 +1740,13 @@ async function wire() {
     state.playhead = video.currentTime;
     renderTimeline();
   });
+  // Reaching the end of the file is the same as reaching the end marker: loop, never stop.
+  video.addEventListener('ended', () => {
+    if (!state.playing) return;
+    video.currentTime = state.trimIn;
+    state.playhead = state.trimIn;
+    video.play().catch(() => {});
+  });
   video.addEventListener('loadedmetadata', renderAll);
 
   window.addEventListener('resize', () => { renderCrop(); renderTimeline(); });
@@ -1850,6 +1878,8 @@ async function wire() {
     } else {
       setStatus(`ffmpeg falhou: ${p.error}`, true);
     }
+    // Encoding paused the picture; unless the user stopped it, it keeps playing.
+    resumeIfAutoPlay();
   });
 }
 
@@ -2281,6 +2311,50 @@ async function runSelfTest(clip) {
       `playing=${state.playing} t=${video.currentTime.toFixed(2)} tail=${tailStart.toFixed(2)}`);
     stopPlayback();
     track.getBoundingClientRect = realRect;
+
+    // Playback loops at the end marker instead of stopping there.
+    state.areas = [{
+      id: 1,
+      crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+      trimIn: 1.0,
+      trimOut: 1.4,
+      subtitles: null,
+    }];
+    state.active = 0;
+    renderAll();
+    await startPlayback(1.0, false);
+    video.currentTime = 1.4;
+    tickPlayback();
+    await check('playback loops at the end of the area',
+      state.playing === true && Math.abs(video.currentTime - 1.0) < 0.05,
+      `playing=${state.playing} t=${video.currentTime.toFixed(3)}`);
+    stopPlayback();
+
+    // Pressing stop is the only thing that clears the intent to keep playing.
+    await startPlayback(1.0, false);
+    await togglePlayback();
+    await check('pressing stop clears the autoplay intent',
+      state.autoPlay === false && state.playing === false,
+      `autoPlay=${state.autoPlay} playing=${state.playing}`);
+    state.autoPlay = true;
+
+    // Switching areas keeps the picture moving, from the new area's start.
+    state.areas = [
+      { id: 1, crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+        trimIn: 0.5, trimOut: 1.0, subtitles: null },
+      { id: 2, crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+        trimIn: 2.0, trimOut: 2.5, subtitles: null },
+    ];
+    state.active = 0;
+    state.autoPlay = true;
+    renderAll();
+    await startPlayback(0.5, false);
+    activateArea(1);
+    await new Promise((r) => setTimeout(r, 250));
+    await check('switching areas keeps playing from the new start',
+      state.playing && state.active === 1 && Math.abs(video.currentTime - 2.0) < 0.6,
+      `playing=${state.playing} active=${state.active + 1} t=${video.currentTime.toFixed(2)}`);
+    stopPlayback();
 
     resetHistory();
     state.areas = [{
