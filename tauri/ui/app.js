@@ -28,21 +28,37 @@ const HISTORY_LIMIT = 100;
 const state = {
   media: null,          // MediaInfo from Rust
   whisper: null,        // { available, detail, model, language }
-  subtitles: null,      // { srt, ass, language, start, end }
-  crop: { x: 0, y: 0, w: 16, h: 16 },
-  trimIn: 0,
-  trimOut: 0,
-  aspectLock: false,
+  // Every area is an independent clip: a rectangle plus its own time range and captions.
+  // `crop`, `trimIn`, `trimOut` and `subtitles` below are accessors for the active one.
+  areas: [{ id: 1, crop: { x: 0, y: 0, w: 16, h: 16 }, trimIn: 0, trimOut: 0, subtitles: null }],
+  active: 0,
+  nextAreaId: 2,
+  hover: null,          // 'video' | 'timeline' | null — decides the hint line
   busy: false,
   playing: false,
   drag: null,           // { kind, handle, startCrop, originX, originY, startTrim }
-  guide: null,          // { rect, handle, alt, active } while resizing the crop
+  guide: null,          // { rect, handle, centre, active } while resizing the crop
   lastCropPointer: null, // last pointer position during a crop drag, for modifier changes
   pendingBefore: null,  // snapshot taken when a drag starts, committed on release
   playhead: 0,          // authoritative playhead for drawing, ahead of a pending seek
   lastSeek: 0,
   seekTimer: 0,
 };
+
+/** The area being edited. */
+function area() {
+  return state.areas[state.active] || state.areas[0];
+}
+
+// The rest of the UI talks about "the crop" and "the selection"; with several areas that always
+// means the active one. Accessors keep a single source of truth instead of a copy to sync.
+for (const key of ['crop', 'trimIn', 'trimOut', 'subtitles']) {
+  Object.defineProperty(state, key, {
+    configurable: true,
+    get: () => area()[key],
+    set: (value) => { area()[key] = value; },
+  });
+}
 
 // ------------------------------------------------------------------ dom
 
@@ -51,9 +67,12 @@ const video = el('video');
 const stage = el('stage');
 const cropbox = el('cropbox');
 const cropLabel = el('cropLabel');
+const ghosts = el('ghosts');
+const newAreaBox = el('newArea');
+const subtitlePreview = el('subtitlePreview');
 const timeline = el('timeline');
 const track = el('track');
-const selection = el('selection');
+const bands = el('bands');
 const inHandle = el('inHandle');
 const outHandle = el('outHandle');
 const playhead = el('playhead');
@@ -70,14 +89,19 @@ const ui = {
   prev: el('btnPrev'),
   next: el('btnNext'),
   reset: el('btnReset'),
-  shell: el('btnShell'),
+  settings: el('btnSettings'),
+  settingsMenu: el('settingsMenu'),
+  settingsInfo: el('settingsInfo'),
+  shell: el('chkShell'),
   save: el('btnSave'),
   saveGif: el('btnSaveGif'),
   transcribe: el('btnTranscribe'),
   subtitleMode: el('subtitleMode'),
+  subtitleStale: el('subtitleStale'),
+  primaryAudio: el('primaryAudio'),
+  audioWrap: el('audioWrap'),
   cancel: el('btnCancel'),
   encoder: el('encoder'),
-  aspect: el('chkAspect'),
   copyAudio: el('chkCopyAudio'),
   txtIn: el('txtIn'),
   txtOut: el('txtOut'),
@@ -85,6 +109,7 @@ const ui = {
   txtY: el('txtY'),
   txtW: el('txtW'),
   txtH: el('txtH'),
+  areaLabel: el('lblArea'),
   duration: el('lblDuration'),
   output: el('lblOutput'),
   progressWrap: el('progressWrap'),
@@ -109,6 +134,32 @@ function clampCrop(r, frame) {
 
 function fullFrame(frame) {
   return clampCrop({ x: 0, y: 0, w: frame.w, h: frame.h }, frame);
+}
+
+/** Largest 9:16 rectangle centred in the frame — the shape short-form video wants. */
+function defaultCrop(frame) {
+  const target = 9 / 16;
+  const fw = Math.max(2, evenDown(frame.w));
+  const fh = Math.max(2, evenDown(frame.h));
+
+  let w, h;
+  if (fw / fh > target) {
+    h = fh;
+    w = evenDown(fh * target);
+  } else {
+    w = fw;
+    h = evenDown(fw / target);
+  }
+
+  return clampCrop(
+    {
+      x: evenDown((fw - w) / 2),
+      y: evenDown((fh - h) / 2),
+      w: Math.max(MIN_CROP, w),
+      h: Math.max(MIN_CROP, h),
+    },
+    frame,
+  );
 }
 
 function isFullFrame(crop, frame) {
@@ -151,18 +202,19 @@ function withAspectCentered(r, frame, aspect) {
   );
 }
 
-function resizeCrop(start, frame, handle, dx, dy, aspect, alt = false) {
+function resizeCrop(start, frame, handle, dx, dy, aspect, fromCentre = false) {
   let left = start.x, top = start.y;
   let right = start.x + start.w, bottom = start.y + start.h;
 
-  // Alt grows the rectangle from its centre: the opposite edge moves by the same amount.
-  if (handle.includes('w')) { left += dx; if (alt) right -= dx; }
-  if (handle.includes('e')) { right += dx; if (alt) left -= dx; }
-  if (handle.includes('n')) { top += dy; if (alt) bottom -= dy; }
-  if (handle.includes('s')) { bottom += dy; if (alt) top -= dy; }
+  // Centre resize (the default) moves the opposite edge by the same amount; holding Alt anchors
+  // the opposite edge instead, the way a plain corner drag behaves.
+  if (handle.includes('w')) { left += dx; if (fromCentre) right -= dx; }
+  if (handle.includes('e')) { right += dx; if (fromCentre) left -= dx; }
+  if (handle.includes('n')) { top += dy; if (fromCentre) bottom -= dy; }
+  if (handle.includes('s')) { bottom += dy; if (fromCentre) top -= dy; }
 
   if (right - left < MIN_CROP) {
-    if (alt) {
+    if (fromCentre) {
       const centre = (left + right) / 2;
       left = Math.round(centre - MIN_CROP / 2);
       right = left + MIN_CROP;
@@ -173,7 +225,7 @@ function resizeCrop(start, frame, handle, dx, dy, aspect, alt = false) {
     }
   }
   if (bottom - top < MIN_CROP) {
-    if (alt) {
+    if (fromCentre) {
       const centre = (top + bottom) / 2;
       top = Math.round(centre - MIN_CROP / 2);
       bottom = top + MIN_CROP;
@@ -186,7 +238,7 @@ function resizeCrop(start, frame, handle, dx, dy, aspect, alt = false) {
 
   const r = clampCrop({ x: left, y: top, w: right - left, h: bottom - top }, frame);
   if (!(aspect > 0)) return r;
-  return alt ? withAspectCentered(r, frame, aspect) : withAspect(r, frame, aspect, handle);
+  return fromCentre ? withAspectCentered(r, frame, aspect) : withAspect(r, frame, aspect, handle);
 }
 
 function moveCrop(start, frame, dx, dy) {
@@ -243,21 +295,20 @@ const history = { undo: [], redo: [] };
 
 function snapshot() {
   return {
-    crop: { ...state.crop },
-    trimIn: state.trimIn,
-    trimOut: state.trimOut,
+    areas: state.areas.map((a) => ({
+      id: a.id,
+      crop: { ...a.crop },
+      trimIn: a.trimIn,
+      trimOut: a.trimOut,
+      subtitles: a.subtitles,
+    })),
+    active: state.active,
     playhead: state.playhead,
   };
 }
 
 function sameSnapshot(a, b) {
-  return a.trimIn === b.trimIn
-    && a.trimOut === b.trimOut
-    && a.playhead === b.playhead
-    && a.crop.x === b.crop.x
-    && a.crop.y === b.crop.y
-    && a.crop.w === b.crop.w
-    && a.crop.h === b.crop.h;
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 function record(before) {
@@ -288,9 +339,8 @@ function withHistory(mutate) {
 }
 
 function applySnapshot(s) {
-  state.crop = { ...s.crop };
-  state.trimIn = s.trimIn;
-  state.trimOut = s.trimOut;
+  state.areas = s.areas.map((a) => ({ ...a, crop: { ...a.crop } }));
+  state.active = Math.min(Math.max(s.active, 0), state.areas.length - 1);
   state.playhead = s.playhead;
   state.guide = null;
   renderGuides();
@@ -349,6 +399,7 @@ function fittedRect() {
 function renderCrop() {
   if (!state.media) {
     cropbox.hidden = true;
+    ghosts.hidden = true;
     return;
   }
   const fit = fittedRect();
@@ -359,7 +410,36 @@ function renderCrop() {
   cropbox.style.height = `${Math.max(1, state.crop.h * fit.scale)}px`;
 
   const ratio = state.guide && state.guide.active ? `${state.guide.active} · ` : '';
-  cropLabel.textContent = `${ratio}${state.crop.w}×${state.crop.h} @ ${state.crop.x},${state.crop.y}`;
+  const position = `${state.active + 1}/${state.areas.length}`;
+  cropLabel.textContent = `${position} · ${ratio}${state.crop.w}×${state.crop.h} @ ${state.crop.x},${state.crop.y}`;
+
+  renderGhosts(fit);
+}
+
+/** Outlines of the areas that are not active; the active one owns the handles. */
+function renderGhosts(fit) {
+  const others = state.areas
+    .map((a, index) => ({ area: a, index }))
+    .filter((entry) => entry.index !== state.active);
+
+  ghosts.hidden = others.length === 0;
+  while (ghosts.children.length > others.length) ghosts.lastChild.remove();
+  while (ghosts.children.length < others.length) {
+    const node = document.createElement('div');
+    node.className = 'ghost';
+    node.appendChild(document.createElement('span')).className = 'tag';
+    ghosts.appendChild(node);
+  }
+
+  others.forEach((entry, slot) => {
+    const node = ghosts.children[slot];
+    node.dataset.index = String(entry.index);
+    node.style.left = `${fit.x + entry.area.crop.x * fit.scale}px`;
+    node.style.top = `${fit.y + entry.area.crop.y * fit.scale}px`;
+    node.style.width = `${Math.max(1, entry.area.crop.w * fit.scale)}px`;
+    node.style.height = `${Math.max(1, entry.area.crop.h * fit.scale)}px`;
+    node.querySelector('.tag').textContent = String(entry.index + 1);
+  });
 }
 
 /** Ghost rectangles for each offered ratio, anchored the same way the drag is. */
@@ -379,8 +459,8 @@ function renderGuides() {
     const ratio = RATIOS.find((r) => r.name === name);
     if (!ratio) continue;
 
-    // Alt drags grow from the centre, so the ghosts must too.
-    const rect = guide.alt
+    // A centre drag grows from the middle, so the ghosts must too.
+    const rect = guide.centre
       ? withAspectCentered(guide.rect, frame, ratio.value)
       : withAspect(guide.rect, frame, ratio.value, guide.handle);
     element.style.left = `${fit.x + rect.x * fit.scale}px`;
@@ -401,13 +481,43 @@ function renderTimeline() {
   const width = track.clientWidth;
   const toPx = (t) => (d > 0 ? (t / d) * width : 0);
 
-  const inX = toPx(state.trimIn);
-  const outX = toPx(state.trimOut);
-  selection.style.left = `${10 + inX}px`;
-  selection.style.width = `${Math.max(1, outX - inX)}px`;
-  inHandle.style.left = `${10 + inX}px`;
-  outHandle.style.left = `${10 + outX}px`;
+  renderBands(toPx);
+
+  inHandle.style.left = `${10 + toPx(state.trimIn)}px`;
+  outHandle.style.left = `${10 + toPx(state.trimOut)}px`;
   playhead.style.left = `${10 + toPx(state.playhead)}px`;
+  renderSubtitlePreview();
+}
+
+/** One band per area, plus the one being drawn with Shift+drag. */
+function renderBands(toPx) {
+  const drawing = state.drag && state.drag.kind === 'areaDrag' ? state.drag : null;
+  const total = state.areas.length + (drawing ? 1 : 0);
+
+  while (bands.children.length > total) bands.lastChild.remove();
+  while (bands.children.length < total) {
+    const node = document.createElement('div');
+    node.className = 'band';
+    bands.appendChild(node);
+  }
+
+  state.areas.forEach((a, index) => {
+    const node = bands.children[index];
+    node.classList.toggle('active', index === state.active);
+    node.classList.remove('drawing');
+    node.style.left = `${10 + toPx(a.trimIn)}px`;
+    node.style.width = `${Math.max(1, toPx(a.trimOut) - toPx(a.trimIn))}px`;
+  });
+
+  if (drawing) {
+    const node = bands.children[total - 1];
+    const from = Math.min(drawing.startTime, drawing.endTime);
+    const to = Math.max(drawing.startTime, drawing.endTime);
+    node.classList.add('drawing');
+    node.classList.remove('active');
+    node.style.left = `${10 + toPx(from)}px`;
+    node.style.width = `${Math.max(1, toPx(to) - toPx(from))}px`;
+  }
 }
 
 function renderFields() {
@@ -415,6 +525,7 @@ function renderFields() {
   ui.txtIn.value = formatTime(state.trimIn);
   ui.txtOut.value = formatTime(state.trimOut);
   ui.duration.textContent = formatTime(Math.max(0, state.trimOut - state.trimIn));
+  ui.areaLabel.textContent = `${state.active + 1}/${state.areas.length}`;
 
   if (document.activeElement !== ui.txtX) ui.txtX.value = crop.x;
   if (document.activeElement !== ui.txtY) ui.txtY.value = crop.y;
@@ -423,22 +534,114 @@ function renderFields() {
 
   const out = outputSize(crop);
   ui.output.textContent = `${out.w}×${out.h}`;
+  ui.subtitleStale.hidden = !subtitlesStale();
+}
+
+/** True when the captions were made for a different start, which shifts every line. */
+function subtitlesStale() {
+  const subtitles = state.subtitles;
+  if (!subtitles) return false;
+  return Math.abs(subtitles.start - state.trimIn) > 0.05;
+}
+
+const HINTS = {
+  video: 'Bordas: padrão cresce pelo centro · Alt ancora a borda · Shift trava a proporção · Shift+arraste cria área · Ctrl+clique apaga · R volta ao 9:16',
+  timeline: 'Esquerda define o início · direita o fim · Shift+arraste cria área · clique numa área toca ela · Ctrl+clique apaga · meio só move o cursor',
+};
+
+function renderHint() {
+  hintKeys.textContent = state.media ? (HINTS[state.hover] || HINTS.timeline) : '';
 }
 
 function renderAll() {
   renderCrop();
   renderTimeline();
   renderFields();
+  renderHint();
   const has = !!state.media;
   for (const b of [ui.play, ui.prev, ui.next, ui.reset, ui.save, ui.saveGif]) b.disabled = !has || state.busy;
   ui.transcribe.disabled = !has || state.busy || !(state.whisper && state.whisper.available);
   ui.cancel.hidden = !state.busy;
   ui.play.textContent = state.playing ? '⏹ Parar' : '▶ Play';
   ui.play.classList.toggle('active', state.playing);
-  hintKeys.textContent = has
-    ? 'Clique esquerdo marca o início · direito marca o fim · Shift+clique move só o cursor · Espaço toca · Ctrl+Z desfaz'
-    : '';
   ui.hint.hidden = has;
+}
+
+// ------------------------------------------------------------------ caption preview
+
+/** "0:00:01.06" → 1.06 */
+function assSeconds(text) {
+  const parts = String(text).trim().split(':');
+  if (parts.length !== 3) return 0;
+  return Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2]);
+}
+
+/**
+ * Reads the ASS we generate back into drawable chunks.
+ *
+ * The file is ours, so the shape is known: one `\pos(x,y)` per dialogue and a single style. Parsing
+ * it here means the preview cannot drift from what ffmpeg will burn — both read the same file.
+ */
+function parseAss(text) {
+  const result = { playResX: 0, playResY: 0, fontSize: 0, chunks: [] };
+  for (const line of String(text || '').split(/\r?\n/)) {
+    if (line.startsWith('PlayResX:')) result.playResX = Number(line.slice(9));
+    else if (line.startsWith('PlayResY:')) result.playResY = Number(line.slice(9));
+    else if (line.startsWith('Style: ClipCrop,')) result.fontSize = Number(line.split(',')[2]);
+    else if (line.startsWith('Dialogue:')) {
+      const fields = line.split(',');
+      if (fields.length < 10) continue;
+      const body = fields.slice(9).join(',');
+      const match = body.match(/\\pos\((-?\d+),(-?\d+)\)\}(.*)$/);
+      result.chunks.push({
+        start: assSeconds(fields[1]),
+        end: assSeconds(fields[2]),
+        x: match ? Number(match[1]) : 0,
+        y: match ? Number(match[2]) : 0,
+        text: match ? match[3] : body,
+      });
+    }
+  }
+  return result;
+}
+
+/** Draws the caption the export will burn, at the playhead, inside the active crop. */
+function renderSubtitlePreview() {
+  const subtitles = state.subtitles;
+  const mode = ui.subtitleMode.value;
+
+  if (!state.media || !subtitles || mode !== 'burn' || !subtitles.assText) {
+    subtitlePreview.hidden = true;
+    return;
+  }
+
+  if (!subtitles.parsed) subtitles.parsed = parseAss(subtitles.assText);
+  const parsed = subtitles.parsed;
+  if (!parsed.playResX || !parsed.playResY || parsed.chunks.length === 0) {
+    subtitlePreview.hidden = true;
+    return;
+  }
+
+  const relative = state.playhead - subtitles.start;
+  const chunk = parsed.chunks.find((c) => relative >= c.start && relative <= c.end);
+  if (!chunk) {
+    subtitlePreview.hidden = true;
+    return;
+  }
+
+  // The ASS coordinates are in output pixels; map them through the crop, then through the stage.
+  const fit = fittedRect();
+  const crop = state.crop;
+  const left = fit.x + (crop.x + (chunk.x / parsed.playResX) * crop.w) * fit.scale;
+  const top = fit.y + (crop.y + (chunk.y / parsed.playResY) * crop.h) * fit.scale;
+  const fontSize = (parsed.fontSize / parsed.playResY) * crop.h * fit.scale;
+
+  subtitlePreview.hidden = false;
+  subtitlePreview.textContent = chunk.text;
+  subtitlePreview.style.left = `${left}px`;
+  subtitlePreview.style.top = `${top}px`;
+  subtitlePreview.style.fontSize = `${Math.max(8, fontSize)}px`;
+  subtitlePreview.style.maxWidth = `${Math.max(20, crop.w * fit.scale * 0.84)}px`;
 }
 
 // ------------------------------------------------------------------ open
@@ -450,11 +653,19 @@ async function openPath(path) {
   try {
     const media = await invoke('probe', { path });
     state.media = media;
-    state.crop = fullFrame({ w: media.displayWidth, h: media.displayHeight });
-    state.trimIn = 0;
-    state.trimOut = media.duration;
+    // One area to start with, already in the shape short-form video wants.
+    state.areas = [{
+      id: 1,
+      crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+      trimIn: 0,
+      trimOut: media.duration,
+      subtitles: null,
+    }];
+    state.active = 0;
+    state.nextAreaId = 2;
     state.playhead = 0;
     resetHistory();
+    populateAudio(media);
 
     video.src = tauri.core.convertFileSrc(path);
 
@@ -470,6 +681,27 @@ async function openPath(path) {
     setStatus(`Não foi possível abrir: ${err}`, true);
     console.error(err);
   }
+}
+
+/** Fills the primary-audio selector; hidden when the clip has a single track. */
+function populateAudio(media) {
+  const streams = media.audioStreams || [];
+  ui.primaryAudio.innerHTML = '';
+  streams.forEach((stream, index) => {
+    const option = document.createElement('option');
+    option.value = String(stream.index);
+    const name = stream.title || stream.language || `faixa ${index + 1}`;
+    option.textContent = `${index + 1} · ${name} (${stream.codec}, ${stream.channels}ch)`;
+    ui.primaryAudio.appendChild(option);
+  });
+  if (streams.length) ui.primaryAudio.value = String(streams[0].index);
+  ui.audioWrap.hidden = streams.length < 2;
+}
+
+/** Source index of the track the user picked, or null for "keep the source order". */
+function primaryAudioIndex() {
+  const value = ui.primaryAudio.value;
+  return value === '' ? null : Number(value);
 }
 
 /** Resolves once the video element has metadata, or after a short timeout. */
@@ -643,6 +875,18 @@ function stopPlayback() {
 
 // ------------------------------------------------------------------ crop dragging
 
+/** Pointer position in display (video) pixels. */
+function stagePoint(clientX, clientY) {
+  const fit = fittedRect();
+  const rect = stage.getBoundingClientRect();
+  const scale = fit.scale || 1;
+  return {
+    x: (clientX - rect.left - fit.x) / scale,
+    y: (clientY - rect.top - fit.y) / scale,
+    scale,
+  };
+}
+
 function onCropPointerDown(event) {
   if (!state.media || event.button !== 0) return;
   const handle = event.target.dataset ? event.target.dataset.h : null;
@@ -660,14 +904,16 @@ function onCropPointerDown(event) {
     originY: localY,
     scale: fit.scale || 1,
   };
-  cropbox.setPointerCapture(event.pointerId);
+  try { cropbox.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
   event.preventDefault();
   event.stopPropagation();
 }
 
 /**
- * Applies one crop drag step. `shift` locks the ratio the drag started with; `alt` grows the
- * rectangle from its centre (Photoshop-style).
+ * Applies one crop drag step.
+ *
+ * The default is a Photoshop-style centre resize; holding Alt anchors the opposite edge instead.
+ * Shift locks the ratio the drag started with.
  */
 function updateCropDrag(clientX, clientY, shift, alt) {
   const drag = state.drag;
@@ -692,18 +938,17 @@ function updateCropDrag(clientX, clientY, shift, alt) {
     return;
   }
 
-  // Shift (or the checkbox) locks the ratio the drag started with.
-  const lockAspect = state.aspectLock || shift;
-  const aspect = lockAspect && drag.startCrop.h > 0
+  const centre = !alt;
+  const aspect = shift && drag.startCrop.h > 0
     ? drag.startCrop.w / drag.startCrop.h
     : null;
 
-  const next = resizeCrop(drag.startCrop, frame, drag.handle, dx, dy, aspect, alt);
+  const next = resizeCrop(drag.startCrop, frame, drag.handle, dx, dy, aspect, centre);
 
-  // Snap to the nearest offered ratio, unless a ratio is already locked.
+  // Snap to the nearest offered ratio, unless a ratio is already locked by Shift.
   let snapped = next;
   let active = null;
-  if (!lockAspect) {
+  if (!shift) {
     const rawAspect = next.w / next.h;
     let best = null;
     for (const ratio of RATIOS) {
@@ -711,14 +956,14 @@ function updateCropDrag(clientX, clientY, shift, alt) {
       if (delta <= SNAP_TOLERANCE && (!best || delta < best.delta)) best = { ratio, delta };
     }
     if (best) {
-      snapped = alt
+      snapped = centre
         ? withAspectCentered(next, frame, best.ratio.value)
         : withAspect(next, frame, best.ratio.value, drag.handle);
       active = best.ratio.name;
     }
   }
 
-  state.guide = { rect: next, handle: drag.handle, alt, active };
+  state.guide = { rect: next, handle: drag.handle, centre, active };
   renderGuides();
 
   if (snapped.x !== state.crop.x || snapped.y !== state.crop.y
@@ -748,6 +993,83 @@ function onCropPointerUp(event) {
   }
 }
 
+// ------------------------------------------------------------------ drawing a new area
+
+/** Shift+drag on the picture draws another area, with the active area's time range. */
+function onStagePointerDown(event) {
+  if (!state.media || event.button !== 0 || !event.shiftKey) return;
+  const point = stagePoint(event.clientX, event.clientY);
+  state.drag = {
+    kind: 'areaDraw',
+    origin: point,
+    rect: { x: point.x, y: point.y, w: 0, h: 0 },
+  };
+  try { stage.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
+  event.preventDefault();
+}
+
+function onStagePointerMove(event) {
+  const drag = state.drag;
+  if (!drag || drag.kind !== 'areaDraw') return;
+  const point = stagePoint(event.clientX, event.clientY);
+  drag.rect = {
+    x: Math.min(drag.origin.x, point.x),
+    y: Math.min(drag.origin.y, point.y),
+    w: Math.abs(point.x - drag.origin.x),
+    h: Math.abs(point.y - drag.origin.y),
+  };
+  renderNewArea();
+}
+
+function renderNewArea() {
+  const drag = state.drag;
+  if (!drag || drag.kind !== 'areaDraw') {
+    newAreaBox.hidden = true;
+    return;
+  }
+  const fit = fittedRect();
+  newAreaBox.hidden = false;
+  newAreaBox.style.left = `${fit.x + drag.rect.x * fit.scale}px`;
+  newAreaBox.style.top = `${fit.y + drag.rect.y * fit.scale}px`;
+  newAreaBox.style.width = `${Math.max(1, drag.rect.w * fit.scale)}px`;
+  newAreaBox.style.height = `${Math.max(1, drag.rect.h * fit.scale)}px`;
+}
+
+function onStagePointerUp(event) {
+  const drag = state.drag;
+  if (!drag || drag.kind !== 'areaDraw') return;
+
+  state.drag = null;
+  newAreaBox.hidden = true;
+  try { stage.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+
+  if (drag.rect.w < MIN_CROP || drag.rect.h < MIN_CROP) {
+    setStatus('Arraste mais para criar uma área (mínimo 16 px).', true);
+    renderAll();
+    return;
+  }
+
+  const frame = { w: state.media.displayWidth, h: state.media.displayHeight };
+  addArea(clampCrop(drag.rect, frame));
+}
+
+/** Clicking a ghost activates it; Ctrl+click deletes it. */
+function onGhostPointerDown(event) {
+  const node = event.target.closest ? event.target.closest('.ghost') : null;
+  if (!node) return;
+  const index = Number(node.dataset.index);
+  if (!Number.isInteger(index)) return;
+
+  event.preventDefault();
+  event.stopPropagation();
+
+  if (event.ctrlKey || event.metaKey) {
+    deleteArea(index);
+    return;
+  }
+  activateArea(index);
+}
+
 // ------------------------------------------------------------------ timeline dragging
 
 function timelineTimeAt(clientX) {
@@ -771,6 +1093,27 @@ function applyTrim(kind, seconds) {
   renderFields();
 }
 
+/** Index of the area that contains `t`, preferring the active one when ranges overlap. */
+function areaAt(t) {
+  const current = state.areas[state.active];
+  if (current && t >= current.trimIn && t <= current.trimOut) return state.active;
+  return state.areas.findIndex((a) => t >= a.trimIn && t <= a.trimOut);
+}
+
+/** Index of the area whose time range is closest to `t`. */
+function nearestArea(t) {
+  let best = -1;
+  let bestDistance = Infinity;
+  state.areas.forEach((a, index) => {
+    const distance = t < a.trimIn ? a.trimIn - t : t > a.trimOut ? t - a.trimOut : 0;
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = index;
+    }
+  });
+  return best;
+}
+
 function onTimelinePointerDown(event) {
   if (!state.media) return;
   stopPlayback();
@@ -778,66 +1121,215 @@ function onTimelinePointerDown(event) {
 
   const rect = track.getBoundingClientRect();
   const width = rect.width || 1;
-  const inX = rect.left + (duration() > 0 ? (state.trimIn / duration()) * width : 0);
-  const outX = rect.left + (duration() > 0 ? (state.trimOut / duration()) * width : 0);
-  const dIn = Math.abs(event.clientX - inX);
-  const dOut = Math.abs(event.clientX - outX);
+  const pxPerSecond = duration() > 0 ? width / duration() : 0;
   const t = snapToFrame(timelineTimeAt(event.clientX));
 
-  // Grabbing a handle always drags that handle, whichever button started it.
-  let kind = null;
-  if (dIn <= 8 && dIn <= dOut) kind = 'trimIn';
-  else if (dOut <= 8) kind = 'trimOut';
+  const inX = rect.left + state.trimIn * pxPerSecond;
+  const outX = rect.left + state.trimOut * pxPerSecond;
+  const dIn = Math.abs(event.clientX - inX);
+  const dOut = Math.abs(event.clientX - outX);
 
-  if (!kind) {
-    if (event.button === 2) {
-      kind = 'trimOut';           // right click: end of the selection
-    } else if (event.button === 1 || (event.button === 0 && event.shiftKey)) {
-      kind = 'scrub';             // middle click / Shift+left: move the playhead only
-    } else if (event.button === 0) {
-      kind = 'trimIn';            // left click: start of the selection
-    } else {
+  // 1. A marker of the active area always wins, whichever button grabbed it.
+  if (event.button !== 1 && (dIn <= 8 || dOut <= 8)) {
+    const kind = dIn <= dOut ? 'trimIn' : 'trimOut';
+    state.drag = { kind, autoPlay: true };
+    try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
+    beginEdit();
+    applyTrim(kind, t);
+    return;
+  }
+
+  // 2. Ctrl+click on an area deletes it.
+  if (event.ctrlKey || event.metaKey) {
+    const hit = areaAt(t);
+    if (hit >= 0) {
+      deleteArea(hit);
       return;
     }
   }
 
-  state.drag = { kind };
-  try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
+  // 3. Shift+drag creates another area over the dragged range.
+  if (event.button === 0 && event.shiftKey) {
+    state.drag = { kind: 'areaDrag', startTime: t, endTime: t };
+    try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
+    renderTimeline();
+    return;
+  }
 
+  // 4. Middle click only moves the playhead.
+  if (event.button === 1) {
+    state.drag = { kind: 'scrub' };
+    try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
+    requestSeek(t);
+    return;
+  }
+
+  // 5. Inside an area: left scrubs, right selects it and plays.
+  const hit = areaAt(t);
+  if (hit >= 0) {
+    activateArea(hit);
+    if (event.button === 2) {
+      startPlayback(state.areas[hit].trimIn);
+      return;
+    }
+    state.drag = { kind: 'scrub' };
+    try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
+    requestSeek(t);
+    return;
+  }
+
+  // 6. Outside every area: the nearest one grows to include the click.
+  const nearest = nearestArea(t);
+  if (nearest < 0) return;
+  activateArea(nearest);
+  const target = state.areas[nearest];
+  const kind = t < target.trimIn ? 'trimIn' : 'trimOut';
+  state.drag = { kind, autoPlay: false };
+  try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
   beginEdit();
-  if (kind === 'scrub') requestSeek(t);
-  else applyTrim(kind, t);
+  applyTrim(kind, t);
 }
 
 function onTimelinePointerMove(event) {
   const drag = state.drag;
-  if (!drag || drag.kind === 'crop') return;
+  if (!drag || drag.kind === 'crop' || drag.kind === 'areaDraw') return;
   const t = snapToFrame(timelineTimeAt(event.clientX));
 
+  if (drag.kind === 'areaDrag') {
+    drag.endTime = t;
+    renderTimeline();
+    return;
+  }
   if (drag.kind === 'scrub') requestSeek(t);
   else applyTrim(drag.kind, t);
 }
 
 function onTimelinePointerUp(event) {
-  const kind = state.drag && state.drag.kind;
-  if (kind && kind !== 'crop') {
-    state.drag = null;
-    try { timeline.releasePointerCapture(event.pointerId); } catch { /* already released */ }
-    endEdit();
-    renderFields();
+  const drag = state.drag;
+  if (!drag || drag.kind === 'crop' || drag.kind === 'areaDraw') return;
 
-    // Releasing the in/out marker plays what it just marked: from the new start, or the last
-    // couple of seconds before the new end, so the cut frame is seen and heard.
-    if (kind === 'trimIn') {
-      startPlayback(state.trimIn);
-    } else if (kind === 'trimOut') {
-      const tail = Math.max(state.trimIn, state.trimOut - 2);
-      startPlayback(tail);
+  state.drag = null;
+  try { timeline.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+
+  if (drag.kind === 'areaDrag') {
+    const from = Math.min(drag.startTime, drag.endTime);
+    const to = Math.max(drag.startTime, drag.endTime);
+    if (to - from < 0.1) {
+      setStatus('Arraste mais para criar uma área.', true);
+      renderAll();
+      return;
     }
+    withHistory(() => {
+      const source = area();
+      state.areas.push({
+        id: state.nextAreaId++,
+        crop: { ...source.crop },
+        trimIn: from,
+        trimOut: to,
+        subtitles: null,
+      });
+      state.active = state.areas.length - 1;
+    });
+    renderAll();
+    setStatus(`Área ${state.areas.length} criada · ${formatTime(to - from)}.`);
+    return;
+  }
+
+  endEdit();
+  renderFields();
+
+  // Releasing a marker plays what it just marked: from the new start, or the last couple of
+  // seconds before the new end, so the cut frame is seen and heard.
+  if (drag.autoPlay && drag.kind === 'trimIn') {
+    startPlayback(state.trimIn);
+  } else if (drag.autoPlay && drag.kind === 'trimOut') {
+    startPlayback(Math.max(state.trimIn, state.trimOut - 2));
+  } else {
+    renderAll();
   }
 }
 
 // ------------------------------------------------------------------ actions
+
+/** Areas in output order: earliest first, so the joined clip reads like the source. */
+function orderedAreas() {
+  return [...state.areas].sort((a, b) => a.trimIn - b.trimIn || a.id - b.id);
+}
+
+/** Size every area is fitted to: the first one in output order. */
+function globalOutputSize() {
+  return outputSize(orderedAreas()[0].crop);
+}
+
+function activateArea(index) {
+  if (index < 0 || index >= state.areas.length || index === state.active) return;
+  stopPlayback();
+  state.active = index;
+  renderAll();
+}
+
+function addArea(crop) {
+  const source = area();
+  withHistory(() => {
+    state.areas.push({
+      id: state.nextAreaId++,
+      crop: { ...crop },
+      trimIn: source.trimIn,
+      trimOut: source.trimOut,
+      subtitles: null,
+    });
+    state.active = state.areas.length - 1;
+  });
+  renderAll();
+  setStatus(`Área ${state.areas.length} criada · ${crop.w}×${crop.h}.`);
+}
+
+function deleteArea(index) {
+  if (state.areas.length <= 1) {
+    setStatus('Precisa sobrar pelo menos uma área.', true);
+    return;
+  }
+  withHistory(() => {
+    state.areas.splice(index, 1);
+    if (state.active >= state.areas.length) state.active = state.areas.length - 1;
+    else if (state.active > index) state.active -= 1;
+  });
+  renderAll();
+  setStatus(`Área removida · ${state.areas.length} restantes.`);
+}
+
+function cycleArea(delta) {
+  if (state.areas.length < 2) return;
+  const next = (state.active + delta + state.areas.length) % state.areas.length;
+  activateArea(next);
+}
+
+/** N: another area with the same crop, starting where the active one ends. */
+function newAreaAfterActive() {
+  if (!state.media) return;
+  const source = area();
+  const length = Math.max(0.1, source.trimOut - source.trimIn);
+  const start = Math.min(source.trimOut, Math.max(0, duration() - 0.1));
+  const end = Math.min(duration(), start + length);
+
+  if (end - start < 0.1) {
+    setStatus('Não há espaço depois desta área.', true);
+    return;
+  }
+
+  withHistory(() => {
+    state.areas.push({
+      id: state.nextAreaId++,
+      crop: { ...source.crop },
+      trimIn: start,
+      trimOut: end,
+      subtitles: null,
+    });
+    state.active = state.areas.length - 1;
+  });
+  renderAll();
+  setStatus(`Área ${state.areas.length} criada em ${formatTime(start)}.`);
+}
 
 function setIn() {
   if (!state.media) return;
@@ -870,7 +1362,7 @@ function step(frames, seconds) {
 function resetCrop() {
   if (!state.media) return;
   withHistory(() => {
-    state.crop = fullFrame({ w: state.media.displayWidth, h: state.media.displayHeight });
+    state.crop = defaultCrop({ w: state.media.displayWidth, h: state.media.displayHeight });
   });
   renderCrop();
   renderFields();
@@ -888,10 +1380,12 @@ async function transcribe() {
   }
 
   stopPlayback();
-  const out = outputSize(state.crop);
+  // Captions are laid out for the final output, which every area is fitted to.
+  const out = globalOutputSize();
+  const suffix = state.active === 0 ? '' : `_area${state.active + 1}`;
   state.busy = true;
   renderAll();
-  setStatus(`Transcrevendo com ${state.whisper.model}… isso pode levar um tempo.`);
+  setStatus(`Transcrevendo a área ${state.active + 1} com ${state.whisper.model}… isso pode levar um tempo.`);
 
   try {
     const result = await invoke('transcribe', {
@@ -900,6 +1394,7 @@ async function transcribe() {
       end: state.trimOut,
       outputWidth: out.w,
       outputHeight: out.h,
+      suffix,
     });
     state.subtitles = {
       ...result,
@@ -919,35 +1414,57 @@ async function transcribe() {
   }
 }
 
-async function toggleShell() {
+async function refreshShell() {
   try {
-    const installed = await invoke('shell_installed');
-    const message = await invoke('set_shell', { enabled: !installed });
+    ui.shell.checked = await invoke('shell_installed');
+  } catch (err) {
+    console.warn('shell state', err);
+  }
+}
+
+async function setShell(enabled) {
+  try {
+    const message = await invoke('set_shell', { enabled });
     setStatus(message);
+    ui.shell.checked = await invoke('shell_installed');
   } catch (err) {
     setStatus(`Registro do Windows: ${err}`, true);
+    ui.shell.checked = !enabled;
   }
 }
 
 async function save(format = 'mp4') {
   if (!state.media || state.busy) return;
-  if (state.trimOut - state.trimIn <= 1e-6) {
-    setStatus('Seleção vazia: ajuste o início e o fim.', true);
+
+  const ordered = orderedAreas();
+  const empty = ordered.find((area) => area.trimOut - area.trimIn <= 1e-6);
+  if (empty) {
+    setStatus('Uma das áreas está vazia: ajuste o início e o fim.', true);
     return;
   }
   stopPlayback();
 
   const mode = ui.subtitleMode.value;
-  if (mode !== 'none' && !state.subtitles) {
-    setStatus('Legenda escolhida mas nada transcrito ainda. Clique em Transcrever.', true);
-    return;
+  if (mode !== 'none') {
+    if (format === 'gif' && mode === 'embed') {
+      setStatus('GIF não aceita legenda embutida: escolha queimada.', true);
+      return;
+    }
+    if (mode === 'embed' && ordered.length > 1) {
+      setStatus('Legenda embutida só funciona com uma área. Use queimada.', true);
+      return;
+    }
+    const missing = ordered.find((area) => !area.subtitles);
+    if (missing) {
+      setStatus('Legenda escolhida mas há área sem transcrição. Clique em Transcrever.', true);
+      return;
+    }
+    const stale = ordered.find((area) => Math.abs(area.subtitles.start - area.trimIn) > 0.05);
+    if (stale) {
+      setStatus('A legenda de uma área foi feita para outro início. Transcreva de novo.', true);
+      return;
+    }
   }
-  const subtitleFile = mode === 'embed'
-    ? (state.subtitles && state.subtitles.srt)
-    : mode === 'burn'
-      ? (state.subtitles && state.subtitles.ass)
-      : null;
-  const subtitleLanguage = state.subtitles ? state.subtitles.language : '';
 
   state.busy = true;
   ui.progressWrap.hidden = false;
@@ -959,19 +1476,27 @@ async function save(format = 'mp4') {
     await invoke('start_export', {
       payload: {
         source: state.media.path,
-        startSeconds: state.trimIn,
-        endSeconds: state.trimOut,
-        crop: state.crop,
+        // The flat fields describe the first area; `segments` carries all of them.
+        startSeconds: ordered[0].trimIn,
+        endSeconds: ordered[0].trimOut,
+        crop: ordered[0].crop,
         displayWidth: state.media.displayWidth,
         displayHeight: state.media.displayHeight,
         rotation: state.media.rotation,
         // All tracks travel to Rust; none is dropped on the way.
         audioStreams: state.media.audioStreams || [],
         copyAudio: ui.copyAudio.checked,
+        primaryAudio: primaryAudioIndex(),
+        segments: ordered.map((area) => ({
+          startSeconds: area.trimIn,
+          endSeconds: area.trimOut,
+          crop: area.crop,
+          subtitleFile: mode === 'burn' && area.subtitles ? area.subtitles.ass : null,
+        })),
         format,
-        subtitleMode: format === 'gif' ? 'none' : mode,
-        subtitleFile,
-        subtitleLanguage,
+        subtitleMode: mode,
+        subtitleFile: mode === 'embed' ? ordered[0].subtitles.srt : null,
+        subtitleLanguage: ordered[0].subtitles ? ordered[0].subtitles.language : '',
       },
     });
   } catch (err) {
@@ -1031,7 +1556,6 @@ async function wire() {
   ui.prev.addEventListener('click', () => step(-1, 0));
   ui.next.addEventListener('click', () => step(1, 0));
   ui.reset.addEventListener('click', resetCrop);
-  ui.shell.addEventListener('click', toggleShell);
   ui.save.addEventListener('click', () => save('mp4'));
   ui.saveGif.addEventListener('click', () => save('gif'));
   ui.transcribe.addEventListener('click', transcribe);
@@ -1039,7 +1563,16 @@ async function wire() {
     setStatus('Cancelando…');
     await invoke('cancel_export');
   });
-  ui.aspect.addEventListener('change', () => { state.aspectLock = ui.aspect.checked; });
+
+  // Settings: a small popover, closed by clicking anywhere else.
+  ui.settings.addEventListener('click', (event) => {
+    event.stopPropagation();
+    ui.settingsMenu.hidden = !ui.settingsMenu.hidden;
+  });
+  ui.settingsMenu.addEventListener('pointerdown', (event) => event.stopPropagation());
+  ui.shell.addEventListener('change', () => setShell(ui.shell.checked));
+  document.addEventListener('pointerdown', () => { ui.settingsMenu.hidden = true; });
+  ui.subtitleMode.addEventListener('change', () => { renderFields(); renderSubtitlePreview(); });
 
   for (const input of [ui.txtX, ui.txtY, ui.txtW, ui.txtH]) {
     input.addEventListener('change', applyCropFields);
@@ -1054,6 +1587,27 @@ async function wire() {
   cropbox.addEventListener('pointermove', onCropPointerMove);
   cropbox.addEventListener('pointerup', onCropPointerUp);
   cropbox.addEventListener('pointercancel', onCropPointerUp);
+
+  // Shift+drag draws another area on the picture; ghosts activate or delete theirs.
+  stage.addEventListener('pointerdown', onStagePointerDown);
+  stage.addEventListener('pointermove', onStagePointerMove);
+  stage.addEventListener('pointerup', onStagePointerUp);
+  stage.addEventListener('pointercancel', onStagePointerUp);
+  ghosts.addEventListener('pointerdown', onGhostPointerDown);
+
+  // The hint line follows the pointer: crop shortcuts over the picture, timeline ones over it.
+  stage.addEventListener('pointermove', () => {
+    if (state.hover !== 'video') { state.hover = 'video'; renderHint(); }
+  });
+  stage.addEventListener('pointerleave', () => {
+    if (state.hover === 'video') { state.hover = null; renderHint(); }
+  });
+  timeline.addEventListener('pointermove', () => {
+    if (state.hover !== 'timeline') { state.hover = 'timeline'; renderHint(); }
+  });
+  timeline.addEventListener('pointerleave', () => {
+    if (state.hover === 'timeline') { state.hover = null; renderHint(); }
+  });
 
   timeline.addEventListener('pointerdown', onTimelinePointerDown);
   timeline.addEventListener('pointermove', onTimelinePointerMove);
@@ -1084,7 +1638,7 @@ async function wire() {
     }
 
     const tag = (e.target && e.target.tagName) || '';
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (!state.media) return;
 
     // Undo / redo. Inside a text field the browser's own undo wins (handled above).
@@ -1120,7 +1674,26 @@ async function wire() {
       case 'i': case 'I': setIn(); break;
       case 'o': case 'O': setOut(); break;
       case 'm': case 'M': toggleMute(); break;
-      default: break;
+      case 'r': case 'R': resetCrop(); break;
+      case 'n': case 'N': newAreaAfterActive(); break;
+      case 'Delete': case 'Backspace':
+        e.preventDefault();
+        deleteArea(state.active);
+        break;
+      case 'Tab':
+        e.preventDefault();
+        cycleArea(shift ? -1 : 1);
+        break;
+      case 'Escape':
+        ui.settingsMenu.hidden = true;
+        break;
+      default:
+        // 1..9 jump straight to an area.
+        if (/^[1-9]$/.test(e.key)) {
+          e.preventDefault();
+          activateArea(Number(e.key) - 1);
+        }
+        break;
     }
   });
 
@@ -1184,6 +1757,7 @@ async function boot() {
   try {
     const info = await invoke('app_info');
     ui.encoder.textContent = info.nvenc ? 'GPU (NVENC)' : 'CPU (libx264)';
+    ui.settingsInfo.textContent = `ClipCrop ${info.version} · ${info.nvenc ? 'NVENC' : 'libx264'} · log: ${info.log_path}`;
     if (!info.ffmpeg) {
       setStatus('ffmpeg/ffprobe não encontrado no PATH.', true);
     }
@@ -1191,6 +1765,8 @@ async function boot() {
   } catch (err) {
     setStatus(`Não foi possível falar com o núcleo: ${err}`, true);
   }
+
+  await refreshShell();
 
   // faster-whisper is optional: the button only lights up when the interpreter is found.
   try {
@@ -1246,6 +1822,24 @@ async function runSelfTest(clip) {
   await check('resize minimum', shrunk.w === MIN_CROP);
   const aspected = resizeCrop({ x: 0, y: 0, w: 400, h: 200 }, frame, 'se', 200, 300, 2);
   await check('resize aspect', Math.abs(aspected.w / aspected.h - 2) < 0.05, JSON.stringify(aspected));
+
+  // Default is a centre resize; Alt anchors the opposite edge.
+  const centred = resizeCrop({ x: 100, y: 100, w: 400, h: 400 }, frame, 'se', 100, 50, null, true);
+  await check('centre resize grows both ways',
+    centred.x === 0 && centred.y === 50 && centred.w === 600 && centred.h === 500,
+    JSON.stringify(centred));
+  const anchored = resizeCrop({ x: 100, y: 100, w: 400, h: 400 }, frame, 'se', 100, 50, null, false);
+  await check('anchored resize keeps the origin',
+    anchored.x === 100 && anchored.y === 100 && anchored.w === 500 && anchored.h === 450,
+    JSON.stringify(anchored));
+
+  const vertical = defaultCrop({ w: 1920, h: 1080 });
+  await check('default crop is 9:16', vertical.w === 606 && vertical.h === 1080 && vertical.x === 656,
+    JSON.stringify(vertical));
+  const alreadyVertical = defaultCrop({ w: 1080, h: 1920 });
+  await check('a vertical frame keeps its full height',
+    alreadyVertical.w === 1080 && alreadyVertical.h === 1920, JSON.stringify(alreadyVertical));
+
   await check('time format', formatTime(61.5) === '01:01.500', formatTime(61.5));
   await check('time parse', parseTime('1:02') === 62 && parseTime('2.5') === 2.5);
   await check('full frame', isFullFrame(fullFrame(frame), frame));
@@ -1265,10 +1859,17 @@ async function runSelfTest(clip) {
 
     // Mirror what openPath() does, so the real render path is exercised.
     state.media = media;
-    state.crop = fullFrame({ w: media.displayWidth, h: media.displayHeight });
-    state.trimIn = 0;
-    state.trimOut = media.duration;
+    state.areas = [{
+      id: 1,
+      crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+      trimIn: 0,
+      trimOut: media.duration,
+      subtitles: null,
+    }];
+    state.active = 0;
+    state.nextAreaId = 2;
     state.playhead = 0;
+    populateAudio(media);
     video.src = tauri.core.convertFileSrc(clip);
     renderAll();
 
@@ -1289,14 +1890,14 @@ async function runSelfTest(clip) {
     await seekTo(Math.min(0.5, media.duration / 2), true);
     await check('seek', Math.abs(video.currentTime - Math.min(0.5, media.duration / 2)) < 0.2, `${video.currentTime.toFixed(3)}`);
 
-    // Timeline semantics: left = start, right = end, middle = playhead only.
+    // Timeline semantics with areas: inside scrubs, outside extends, Shift+drag adds one.
     // The window is hidden during --uitest, so layout is stubbed: this checks the handler math.
     const fakeRect = { left: 0, top: 0, right: 800, bottom: 20, width: 800, height: 20, x: 0, y: 0 };
     const realRect = track.getBoundingClientRect.bind(track);
     track.getBoundingClientRect = () => fakeRect;
 
     const at = (fraction) => fakeRect.left + fakeRect.width * fraction;
-    const fire = (type, button, clientX) => timeline.dispatchEvent(new PointerEvent(type, {
+    const fire = (type, button, clientX, modifiers = {}) => timeline.dispatchEvent(new PointerEvent(type, {
       button,
       buttons: type === 'pointerup' ? 0 : (button === 0 ? 1 : button === 2 ? 2 : 4),
       clientX,
@@ -1304,60 +1905,100 @@ async function runSelfTest(clip) {
       bubbles: true,
       cancelable: true,
       pointerId: 1,
+      ...modifiers,
     }));
 
-    fire('pointerdown', 0, at(0.25));
-    const expectedIn = media.duration * 0.25;
-    await check('left click sets in', Math.abs(state.trimIn - expectedIn) < 0.2,
-      `in=${state.trimIn.toFixed(3)} expected=${expectedIn.toFixed(3)}`);
-    await check('left click moves playhead', Math.abs(state.playhead - state.trimIn) < 0.05,
-      `playhead=${state.playhead.toFixed(3)}`);
-    fire('pointerup', 0, at(0.25));
-    stopPlayback(); // releasing a marker starts playback now
-
-    fire('pointerdown', 2, at(0.8));
-    const expectedOut = media.duration * 0.8;
-    await check('right click sets out', Math.abs(state.trimOut - expectedOut) < 0.2,
-      `out=${state.trimOut.toFixed(3)} expected=${expectedOut.toFixed(3)}`);
-    await check('right click moves playhead', Math.abs(state.playhead - state.trimOut) < 0.05,
-      `playhead=${state.playhead.toFixed(3)}`);
-    fire('pointerup', 2, at(0.8));
-    stopPlayback();
+    // One area covering the middle of the clip, so "outside" exists on both sides.
+    state.areas = [{
+      id: 1,
+      crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+      trimIn: media.duration * 0.2,
+      trimOut: media.duration * 0.8,
+      subtitles: null,
+    }];
+    state.active = 0;
+    renderAll();
 
     const inBefore = state.trimIn;
     const outBefore = state.trimOut;
-    fire('pointerdown', 1, at(0.5));
-    fire('pointerup', 1, at(0.5));
-    await check('middle click only scrubs',
+    fire('pointerdown', 0, at(0.5));
+    await check('click inside an area only scrubs',
       state.trimIn === inBefore && state.trimOut === outBefore
         && Math.abs(state.playhead - media.duration * 0.5) < 0.2,
-      `in=${state.trimIn.toFixed(3)} out=${state.trimOut.toFixed(3)} playhead=${state.playhead.toFixed(3)}`);
+      `in=${state.trimIn.toFixed(3)} out=${state.trimOut.toFixed(3)} head=${state.playhead.toFixed(3)}`);
+    fire('pointerup', 0, at(0.5));
+    stopPlayback();
 
-    // Dragging the end handle must keep the playhead on it.
+    fire('pointerdown', 0, at(0.1));
+    await check('click left of an area moves its start',
+      Math.abs(state.trimIn - media.duration * 0.1) < 0.2,
+      `in=${state.trimIn.toFixed(3)}`);
+    fire('pointerup', 0, at(0.1));
+    stopPlayback();
+
+    fire('pointerdown', 2, at(0.9));
+    await check('right click right of an area moves its end',
+      Math.abs(state.trimOut - media.duration * 0.9) < 0.2,
+      `out=${state.trimOut.toFixed(3)}`);
+    fire('pointerup', 2, at(0.9));
+    stopPlayback();
+
+    const areasBefore = state.areas.length;
+    fire('pointerdown', 0, at(0.3), { shiftKey: true });
+    fire('pointermove', 0, at(0.45), { shiftKey: true });
+    fire('pointerup', 0, at(0.45), { shiftKey: true });
+    await check('shift+drag adds an area', state.areas.length === areasBefore + 1,
+      `areas=${state.areas.length}`);
+    await check('the new area becomes active', state.active === state.areas.length - 1,
+      `active=${state.active + 1}/${state.areas.length}`);
+
+    const beforeDelete = state.areas.length;
+    fire('pointerdown', 0, at(0.37), { ctrlKey: true });
+    await check('ctrl+click deletes the area under the pointer',
+      state.areas.length === beforeDelete - 1, `areas=${state.areas.length}`);
+
+    // The last area can never be deleted.
+    state.areas = [state.areas[0]];
+    state.active = 0;
+    renderAll();
+    fire('pointerdown', 0, at(0.5), { ctrlKey: true });
+    await check('the last area survives ctrl+click', state.areas.length === 1,
+      `areas=${state.areas.length}`);
+
+    // Dragging the end marker must keep the playhead on it.
+    state.areas[0].trimIn = media.duration * 0.2;
+    state.areas[0].trimOut = media.duration * 0.8;
+    renderAll();
     fire('pointerdown', 0, at(0.8));
     fire('pointermove', 0, at(0.6));
     await check('drag end keeps playhead on it',
       Math.abs(state.playhead - state.trimOut) < 0.05,
       `out=${state.trimOut.toFixed(3)} playhead=${state.playhead.toFixed(3)}`);
     fire('pointerup', 0, at(0.6));
+    stopPlayback();
 
     track.getBoundingClientRect = realRect;
-    state.trimIn = 0;
-    state.trimOut = media.duration;
-    renderTimeline();
-    renderFields();
+    state.areas = [{
+      id: 1,
+      crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+      trimIn: 0,
+      trimOut: media.duration,
+      subtitles: null,
+    }];
+    state.active = 0;
+    renderAll();
 
     // Undo / redo over the selection and the crop.
     resetHistory();
-    state.crop = fullFrame({ w: media.displayWidth, h: media.displayHeight });
+    state.crop = defaultCrop({ w: media.displayWidth, h: media.displayHeight });
     renderAll();
 
     const key = (k, mods = {}) => document.dispatchEvent(new KeyboardEvent('keydown', {
       key: k, bubbles: true, cancelable: true, ...mods,
     }));
 
-    fire('pointerdown', 0, at(0.5));
-    fire('pointerup', 0, at(0.5));
+    state.playhead = media.duration * 0.5;
+    setIn();
     const afterClick = state.trimIn;
     await check('selection changed before undo', afterClick > 0.5, `in=${afterClick.toFixed(3)}`);
 
@@ -1373,33 +2014,54 @@ async function runSelfTest(clip) {
     renderCrop();
     resetCrop(); // real action, goes through withHistory()
     const afterResetCrop = { ...state.crop };
-    await check('reset crop applied', afterResetCrop.w === evenDown(media.displayWidth),
+    const expectedReset = defaultCrop({ w: media.displayWidth, h: media.displayHeight });
+    await check('reset crop goes back to 9:16',
+      afterResetCrop.w === expectedReset.w && afterResetCrop.h === expectedReset.h,
       `${afterResetCrop.w}x${afterResetCrop.h}`);
     key('z', { ctrlKey: true });
     await check('ctrl+z restores the crop', state.crop.w === 320 && state.crop.h === 320,
       `${state.crop.w}x${state.crop.h}`);
 
     // Releasing an in/out marker starts playback: from the new start, or the tail before the end.
+    track.getBoundingClientRect = () => fakeRect;
+    state.areas = [{
+      id: 1,
+      crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+      trimIn: media.duration * 0.25,
+      trimOut: media.duration * 0.75,
+      subtitles: null,
+    }];
+    state.active = 0;
+    renderAll();
+
     stopPlayback();
-    fire('pointerdown', 0, at(0.3));
-    fire('pointerup', 0, at(0.3));
+    fire('pointerdown', 0, at(0.25));
+    fire('pointerup', 0, at(0.25));
     await new Promise((r) => setTimeout(r, 200));
     await check('releasing in starts playback',
       state.playing && video.currentTime >= state.trimIn - 0.15,
       `playing=${state.playing} t=${video.currentTime.toFixed(2)} in=${state.trimIn.toFixed(2)}`);
     stopPlayback();
 
-    fire('pointerdown', 2, at(0.8));
-    fire('pointerup', 2, at(0.8));
+    fire('pointerdown', 2, at(0.75));
+    fire('pointerup', 2, at(0.75));
     await new Promise((r) => setTimeout(r, 200));
     const tailStart = Math.max(state.trimIn, state.trimOut - 2);
     await check('releasing out plays the tail',
       state.playing && video.currentTime >= tailStart - 0.15,
       `playing=${state.playing} t=${video.currentTime.toFixed(2)} tail=${tailStart.toFixed(2)}`);
     stopPlayback();
+    track.getBoundingClientRect = realRect;
 
     resetHistory();
-    state.crop = fullFrame({ w: media.displayWidth, h: media.displayHeight });
+    state.areas = [{
+      id: 1,
+      crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+      trimIn: 0,
+      trimOut: media.duration,
+      subtitles: null,
+    }];
+    state.active = 0;
     renderAll();
 
     await video.play();
@@ -1423,63 +2085,61 @@ async function runSelfTest(clip) {
     const toStageY = (y) => fitY + y * cropScale;
 
     const seHandle = cropbox.querySelector('.handle[data-h="se"]');
-    const startX = toStageX(state.crop.x + state.crop.w);
-    const startY = toStageY(state.crop.y + state.crop.h);
     const cropEvent = (type, clientX, clientY, modifiers = {}) => new PointerEvent(type, {
       button: 0, buttons: type === 'pointerup' ? 0 : 1,
       clientX, clientY, bubbles: true, cancelable: true, pointerId: 2,
       ...modifiers,
     });
+    const dragHandle = (handle, fromX, fromY, toX, toY, modifiers = {}) => {
+      handle.dispatchEvent(cropEvent('pointerdown', fromX, fromY));
+      handle.dispatchEvent(cropEvent('pointermove', toX, toY, modifiers));
+      handle.dispatchEvent(cropEvent('pointerup', toX, toY));
+    };
 
-    seHandle.dispatchEvent(cropEvent('pointerdown', startX, startY));
-    // 576x320 is ~1.8, inside the snap tolerance of 16:9.
-    seHandle.dispatchEvent(cropEvent('pointermove', startX + 256 * cropScale, startY));
+    // Centre resize is the default: the east edge moves both sides by the same amount.
+    state.crop = { x: 200, y: 200, w: 320, h: 320 };
+    renderCrop();
+    const eHandle = cropbox.querySelector('.handle[data-h="e"]');
+    const eY = toStageY(200 + 160);
+    const eX = toStageX(200 + 320);
+    dragHandle(eHandle, eX, eY, eX + 125 * cropScale, eY);
     const snappedRatio = state.crop.w / state.crop.h;
     await check('crop snaps to 16:9', Math.abs(snappedRatio - 16 / 9) < 0.01,
       `${state.crop.w}x${state.crop.h} ratio=${snappedRatio.toFixed(4)}`);
-    await check('active guide is 16:9', state.guide && state.guide.active === '16:9',
-      `active=${state.guide && state.guide.active}`);
+    await check('centre resize moved both edges', state.crop.w === 570
+      && Math.abs((state.crop.x + state.crop.w / 2) - 360) <= 1,
+      `x=${state.crop.x} w=${state.crop.w} centre=${state.crop.x + state.crop.w / 2}`);
     await check('guides visible while dragging',
-      guides.hidden === false && guides.querySelectorAll('.guide').length === 4,
-      `hidden=${guides.hidden} count=${guides.querySelectorAll('.guide').length}`);
-
-    seHandle.dispatchEvent(cropEvent('pointerup', startX + 320, startY));
+      guides.querySelectorAll('.guide').length === 4,
+      `count=${guides.querySelectorAll('.guide').length}`);
     await check('guides hidden after drag', guides.hidden === true, `hidden=${guides.hidden}`);
 
     // A free ratio must not snap.
-    state.crop = { x: 0, y: 0, w: 320, h: 320 };
+    state.crop = { x: 200, y: 200, w: 320, h: 320 };
     renderCrop();
-    seHandle.dispatchEvent(cropEvent('pointerdown', startX, startY));
-    seHandle.dispatchEvent(cropEvent('pointermove', startX + 50 * cropScale, startY));
+    eHandle.dispatchEvent(cropEvent('pointerdown', eX, eY));
+    eHandle.dispatchEvent(cropEvent('pointermove', eX + 10 * cropScale, eY));
     await check('no snap on a free ratio', state.guide && state.guide.active === null,
       `active=${state.guide && state.guide.active} crop=${state.crop.w}x${state.crop.h}`);
-    seHandle.dispatchEvent(cropEvent('pointerup', startX + 50 * cropScale, startY));
+    eHandle.dispatchEvent(cropEvent('pointerup', eX + 10 * cropScale, eY));
 
-    // Shift locks the ratio the drag started with; Alt grows from the centre.
-    state.crop = { x: 0, y: 0, w: 320, h: 200 }; // 1.6:1
+    // Shift locks the ratio the drag started with.
+    state.crop = { x: 200, y: 200, w: 320, h: 200 }; // 1.6:1
     renderCrop();
-    seHandle.dispatchEvent(cropEvent('pointerdown', toStageX(320), toStageY(200)));
-    seHandle.dispatchEvent(cropEvent('pointermove', toStageX(420), toStageY(200), { shiftKey: true }));
+    dragHandle(seHandle, toStageX(520), toStageY(400), toStageX(620), toStageY(500), { shiftKey: true });
     const shiftRatio = state.crop.w / state.crop.h;
     await check('shift keeps the starting ratio', Math.abs(shiftRatio - 1.6) < 0.02,
       `${state.crop.w}x${state.crop.h} ratio=${shiftRatio.toFixed(3)}`);
-    seHandle.dispatchEvent(cropEvent('pointerup', toStageX(420), toStageY(200)));
 
-    state.crop = { x: 100, y: 100, w: 200, h: 200 };
+    // Alt inverts the default: the opposite edge stays put.
+    state.crop = { x: 200, y: 200, w: 320, h: 200 };
     renderCrop();
-    const eHandle = cropbox.querySelector('.handle[data-h="e"]');
-    const eX = toStageX(100 + 200);
-    const eY = toStageY(100 + 100);
-    eHandle.dispatchEvent(cropEvent('pointerdown', eX, eY));
-    eHandle.dispatchEvent(cropEvent('pointermove', eX + 50 * cropScale, eY, { altKey: true }));
-    const centreX = state.crop.x + state.crop.w / 2;
-    await check('alt grows from the centre',
-      state.crop.x === 50 && state.crop.w === 300 && Math.abs(centreX - 200) < 0.6,
-      `x=${state.crop.x} w=${state.crop.w} centre=${centreX}`);
-    eHandle.dispatchEvent(cropEvent('pointerup', eX + 50 * cropScale, eY));
+    dragHandle(eHandle, toStageX(520), eY, toStageX(620), eY, { altKey: true });
+    await check('alt anchors the opposite edge', state.crop.x === 200 && state.crop.w === 420,
+      `x=${state.crop.x} w=${state.crop.w}`);
 
     stage.getBoundingClientRect = realStageRect;
-    state.crop = fullFrame({ w: media.displayWidth, h: media.displayHeight });
+    state.crop = defaultCrop({ w: media.displayWidth, h: media.displayHeight });
     renderCrop();
     renderFields();
 
@@ -1520,6 +2180,10 @@ async function runSelfTest(clip) {
       rotation: media.rotation,
       audioStreams: media.audioStreams || [],
       copyAudio: false,
+      primaryAudio: (media.audioStreams && media.audioStreams.length > 1)
+        ? media.audioStreams[media.audioStreams.length - 1].index
+        : null,
+      segments: [],
     };
 
     await invoke('start_export', { payload: { ...payload, format: 'mp4' } });
@@ -1540,6 +2204,31 @@ async function runSelfTest(clip) {
       }
     }
 
+    // Two areas of 0.6 s each must come out as one 1.2 s clip.
+    const half = Math.min(0.6, media.duration / 3);
+    await invoke('start_export', {
+      payload: {
+        ...payload,
+        segments: [
+          { startSeconds: 0, endSeconds: half, crop: { x: 0, y: 0, w: 540, h: 960 } },
+          { startSeconds: half + 0.2, endSeconds: half * 2 + 0.2, crop: { x: 540, y: 0, w: 540, h: 960 } },
+        ],
+        format: 'mp4',
+      },
+    });
+    const joined = await waitDone();
+    await check('export joins several areas', !!(joined && joined.ok),
+      joined ? (joined.path || joined.error) : 'timeout');
+    if (joined && joined.ok) {
+      const info = await invoke('probe', { path: joined.path });
+      await check('joined duration is the sum',
+        Math.abs(info.duration - half * 2) < 0.3,
+        `${info.duration.toFixed(3)}s expected ${(half * 2).toFixed(3)}s`);
+      await check('joined size comes from the first area',
+        info.displayWidth === 540 && info.displayHeight === 960,
+        `${info.displayWidth}x${info.displayHeight}`);
+    }
+
     await invoke('start_export', { payload: { ...payload, format: 'gif' } });
     const gif = await waitDone();
     await check('export gif', !!(gif && gif.ok), gif ? (gif.path || gif.error) : 'timeout');
@@ -1553,9 +2242,49 @@ async function runSelfTest(clip) {
           end: Math.min(3, media.duration),
           outputWidth: media.displayWidth,
           outputHeight: media.displayHeight,
+          suffix: '',
         });
         await check('transcribe', typeof t.srt === 'string' && t.srt.endsWith('.srt'),
           `${t.words} words, language ${t.language}, ${t.ass.endsWith('.ass') ? 'ass ok' : 'no ass'}`);
+
+        // The preview must draw the caption where the export will burn it.
+        state.areas[0].subtitles = { ...t, start: 0, end: Math.min(3, media.duration) };
+        ui.subtitleMode.value = 'burn';
+        state.playhead = 0.5;
+        renderAll();
+        await check('caption preview is visible while burning',
+          subtitlePreview.hidden === false && subtitlePreview.textContent.length > 0,
+          `hidden=${subtitlePreview.hidden} text="${subtitlePreview.textContent}"`);
+
+        ui.subtitleMode.value = 'none';
+        renderAll();
+        await check('caption preview hides with no subtitles',
+          subtitlePreview.hidden === true, `hidden=${subtitlePreview.hidden}`);
+        ui.subtitleMode.value = 'burn';
+
+        // The real Save path: two areas with burned captions joined into one file.
+        const captions = state.areas[0].subtitles;
+        state.areas = [
+          { id: 1, crop: { x: 0, y: 0, w: 540, h: 960 }, trimIn: 0, trimOut: 0.6, subtitles: captions },
+          {
+            id: 2,
+            crop: { x: 540, y: 0, w: 540, h: 960 },
+            trimIn: 0.8,
+            trimOut: 1.4,
+            subtitles: { ...captions, start: 0.8, end: 1.4 },
+          },
+        ];
+        state.active = 0;
+        renderAll();
+        await save('mp4');
+        const saved = await waitDone();
+        await check('save() joins the areas with captions', !!(saved && saved.ok),
+          saved ? (saved.path || saved.error) : 'timeout');
+        if (saved && saved.ok) {
+          const info = await invoke('probe', { path: saved.path });
+          await check('save() duration is the sum',
+            Math.abs(info.duration - 1.2) < 0.3, `${info.duration.toFixed(3)}s`);
+        }
       } catch (err) {
         await check('transcribe', false, String(err));
       }

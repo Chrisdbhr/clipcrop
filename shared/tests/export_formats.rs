@@ -109,6 +109,8 @@ fn mp4_export_keeps_every_audio_track_and_language() {
         subtitle_mode: SubtitleMode::None,
         subtitle_file: None,
         subtitle_language: String::new(),
+        primary_audio: None,
+        segments: Vec::new(),
     };
 
     let out = export(&tools, &request);
@@ -174,6 +176,8 @@ fn mp4_export_reencodes_non_aac_audio_instead_of_failing() {
         subtitle_mode: SubtitleMode::None,
         subtitle_file: None,
         subtitle_language: String::new(),
+        primary_audio: None,
+        segments: Vec::new(),
     };
 
     let out = export(&tools, &request);
@@ -209,6 +213,8 @@ fn gif_export_is_a_valid_animation_without_audio() {
         subtitle_mode: SubtitleMode::None,
         subtitle_file: None,
         subtitle_language: String::new(),
+        primary_audio: None,
+        segments: Vec::new(),
     };
 
     let out = export(&tools, &request);
@@ -259,6 +265,8 @@ fn gif_export_never_upscales_a_small_crop() {
         subtitle_mode: SubtitleMode::None,
         subtitle_file: None,
         subtitle_language: String::new(),
+        primary_audio: None,
+        segments: Vec::new(),
     };
 
     let out = export(&tools, &request);

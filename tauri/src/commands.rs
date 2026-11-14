@@ -189,11 +189,16 @@ pub fn whisper_status() -> WhisperStatus {
 pub struct TranscriptResult {
     pub srt: String,
     pub ass: String,
+    /// The ASS body itself, so the webview can preview exactly what will be burned.
+    pub ass_text: String,
     pub words: usize,
     pub language: String,
 }
 
-/// Transcribes the selection and writes `<stem>_clip.srt` and `.ass` next to the source.
+/// Transcribes the selection and writes `<stem>_clip<suffix>.srt` and `.ass` next to the source.
+///
+/// `suffix` keeps one pair of files per area (`_area2`, `_area3`), so a multi-area export can burn
+/// the right captions into each segment.
 #[tauri::command]
 pub fn transcribe(
     state: State<'_, AppState>,
@@ -202,6 +207,7 @@ pub fn transcribe(
     end: f64,
     output_width: i32,
     output_height: i32,
+    suffix: Option<String>,
 ) -> Result<TranscriptResult, String> {
     let tools = state.tools()?;
     let setup = whisper::detect()?;
@@ -250,7 +256,8 @@ pub fn transcribe(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "clip".into());
-    let clip = source.with_file_name(format!("{stem}_clip.mp4"));
+    let suffix = suffix.unwrap_or_default();
+    let clip = source.with_file_name(format!("{stem}_clip{suffix}.mp4"));
     let size = SizeI::new(output_width.max(2), output_height.max(2));
     let (srt, ass) = whisper::write_subtitles(&transcript, &clip, size)?;
 
@@ -263,6 +270,7 @@ pub fn transcribe(
     Ok(TranscriptResult {
         srt: srt.to_string_lossy().into_owned(),
         ass: ass.to_string_lossy().into_owned(),
+        ass_text: std::fs::read_to_string(&ass).unwrap_or_default(),
         words: transcript.words.len(),
         language: transcript.language,
     })
@@ -297,6 +305,24 @@ pub struct ExportPayload {
     pub gif_fps: Option<u32>,
     #[serde(default)]
     pub gif_max_width: Option<i32>,
+    /// Source index of the audio track that must come out first.
+    #[serde(default)]
+    pub primary_audio: Option<u32>,
+    /// Areas to concatenate, in output order. One or none keeps the single-selection path.
+    #[serde(default)]
+    pub segments: Vec<SegmentPayload>,
+}
+
+/// One area of a multi-area export.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentPayload {
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub crop: RectI,
+    /// ASS file burned into this segment.
+    #[serde(default)]
+    pub subtitle_file: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -342,13 +368,27 @@ pub fn start_export(
     )?;
     let part = export_job::part_path(&destination);
 
+    let segments: Vec<export_job::Segment> = payload
+        .segments
+        .iter()
+        .map(|s| export_job::Segment {
+            start_seconds: s.start_seconds,
+            end_seconds: s.end_seconds,
+            crop: s.crop,
+            subtitle_file: s.subtitle_file.clone(),
+        })
+        .collect();
+
+    // The output size comes from the first area; every other one is fitted to it.
+    let output_crop = segments.first().map(|s| s.crop).unwrap_or(payload.crop);
+
     let request = ExportRequest {
         source: payload.source.clone(),
         start_seconds: payload.start_seconds,
         end_seconds: payload.end_seconds,
         crop: payload.crop,
         display_size: SizeI::new(payload.display_width, payload.display_height),
-        output_size: cm::output_size(0, 0, payload.crop),
+        output_size: cm::output_size(0, 0, output_crop),
         rotation: payload.rotation,
         audio_streams: payload.audio_streams.clone(),
         copy_audio: payload.copy_audio,
@@ -364,6 +404,8 @@ pub fn start_export(
         },
         subtitle_file: payload.subtitle_file.clone(),
         subtitle_language: payload.subtitle_language.clone().unwrap_or_default(),
+        primary_audio: payload.primary_audio,
+        segments,
     };
 
     log::info!(

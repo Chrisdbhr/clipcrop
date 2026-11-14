@@ -146,6 +146,8 @@ fn base_request(source: &Path, size: SizeI) -> ExportRequest {
         subtitle_mode: SubtitleMode::None,
         subtitle_file: None,
         subtitle_language: String::new(),
+        primary_audio: None,
+        segments: Vec::new(),
     }
 }
 
@@ -240,6 +242,50 @@ fn gif_burns_captions_too() {
     let band_bottom = (height as f64 * 0.70) as usize;
     let bright = bright_in_band(width, &buffer, band_top, band_bottom);
     assert!(bright > 100, "expected burned caption pixels in the gif, found {bright}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn concatenated_areas_burn_their_own_captions() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("concat-burn");
+    let source = vertical_clip(&tools.ffmpeg, &dir);
+    let size = SizeI::new(1080, 1920);
+
+    let (_srt_a, ass_a) =
+        whisper::write_subtitles(&sample_transcript(), &source, size).expect("subs a");
+    let (_srt_b, ass_b) =
+        whisper::write_subtitles(&sample_transcript(), &source, size).expect("subs b");
+
+    let mut request = base_request(&source, size);
+    request.subtitle_mode = SubtitleMode::Burn;
+    request.output_size = size;
+    request.segments = vec![
+        {
+            let mut segment = export_job::Segment::new(0.0, 1.0, cm::full_frame(size));
+            segment.subtitle_file = Some(ass_a.to_string_lossy().into_owned());
+            segment
+        },
+        {
+            let mut segment = export_job::Segment::new(1.0, 2.0, cm::full_frame(size));
+            segment.subtitle_file = Some(ass_b.to_string_lossy().into_owned());
+            segment
+        },
+    ];
+
+    let out = export(&tools, &request);
+
+    // Each half of the joined clip must show its own caption in the TikTok band.
+    for (seconds, label) in [(0.4, "first segment"), (1.4, "second segment")] {
+        let (width, height, buffer) = frame_at(&tools.ffmpeg, &out, seconds);
+        let band_top = (height as f64 * 0.55) as usize;
+        let band_bottom = (height as f64 * 0.70) as usize;
+        let bright = bright_in_band(width, &buffer, band_top, band_bottom);
+        assert!(bright > 500, "{label}: expected burned caption pixels, found {bright}");
+        let outside = bright_in_band(width, &buffer, 0, band_top);
+        assert_eq!(outside, 0, "{label}: caption leaked above the band");
+    }
 
     std::fs::remove_dir_all(&dir).ok();
 }

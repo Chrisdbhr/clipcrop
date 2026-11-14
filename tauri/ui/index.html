@@ -10,25 +10,35 @@
   <div id="app">
     <div id="toolbar">
       <button id="btnOpen" title="Abrir um vídeo (ou arraste o arquivo para a janela)">Abrir</button>
-      <button id="btnPlay" title="Tocar a seleção (Espaço)" disabled>▶ Play</button>
+      <button id="btnPlay" title="Tocar a área ativa (Espaço)" disabled>▶ Play</button>
       <button id="btnMute" title="Mudo (M)">🔊</button>
       <input type="range" id="volume" min="0" max="1" step="0.01" value="1" title="Volume">
       <button id="btnPrev" title="Frame anterior (←)" disabled>◀</button>
       <button id="btnNext" title="Próximo frame (→)" disabled>▶|</button>
-      <button id="btnReset" title="Recorte volta ao frame inteiro" disabled>Reset</button>
-      <label id="aspectWrap" class="check" title="Mantém a proporção ao arrastar o recorte">
-        <input type="checkbox" id="chkAspect"> Travar proporção
-      </label>
-      <button id="btnShell" title="Adiciona/remove &quot;Editar com ClipCrop&quot; no botão direito">Menu do Windows</button>
-      <button id="btnSave" title="Exporta a seleção recortada em MP4 (H.264 + AAC, todas as faixas de áudio)" disabled>Salvar</button>
-      <button id="btnSaveGif" title="Exporta a seleção recortada como GIF animado (sem áudio)" disabled>Salvar GIF</button>
-      <button id="btnTranscribe" title="Transcreve a seleção com faster-whisper" disabled>Transcrever</button>
+      <button id="btnReset" title="Recorte da área ativa volta ao 9:16 (R)" disabled>Reset</button>
+      <button id="btnSave" title="Exporta todas as áreas, em ordem de tempo, num único MP4" disabled>Salvar</button>
+      <button id="btnSaveGif" title="Exporta as áreas como GIF animado (sem áudio)" disabled>Salvar GIF</button>
+      <button id="btnTranscribe" title="Transcreve a área ativa com faster-whisper" disabled>Transcrever</button>
       <button id="btnCancel" class="danger" hidden>Cancelar</button>
       <span id="encoder" class="muted">…</span>
+      <div id="settingsWrap">
+        <button id="btnSettings" class="icon" title="Configurações">⚙</button>
+        <div id="settingsMenu" hidden>
+          <strong>Configurações</strong>
+          <label class="check">
+            <input type="checkbox" id="chkShell"> Menu do Windows
+          </label>
+          <span class="muted small">Adiciona “Editar com ClipCrop” ao botão direito do Explorador.</span>
+          <span class="sep"></span>
+          <span class="muted small" id="settingsInfo"></span>
+        </div>
+      </div>
     </div>
 
-    <div id="stage" title="Arraste as bordas para recortar · Shift mantém a proporção inicial · Alt redimensiona pelo centro">
+    <div id="stage" title="Área ativa: arraste as bordas para recortar">
       <video id="video" playsinline preload="auto"></video>
+      <div id="ghosts" hidden></div>
+      <div id="newArea" hidden></div>
       <div id="cropbox" hidden>
         <div class="handle" data-h="nw"></div>
         <div class="handle" data-h="n"></div>
@@ -46,14 +56,15 @@
         <div class="guide" data-r="1:1"></div>
         <div class="guide" data-r="9:16"></div>
       </div>
+      <div id="subtitlePreview" hidden></div>
       <div id="hint">Abra um vídeo para começar</div>
     </div>
 
-    <div id="timeline" hidden title="Clique esquerdo marca o início · clique direito marca o fim · Shift+clique ou botão do meio só move o cursor">
+    <div id="timeline" hidden>
       <div id="track"></div>
-      <div id="selection"></div>
-      <div id="inHandle" class="trim" title="Início da seleção"></div>
-      <div id="outHandle" class="trim" title="Fim da seleção"></div>
+      <div id="bands"></div>
+      <div id="inHandle" class="trim" title="Início da área ativa"></div>
+      <div id="outHandle" class="trim" title="Fim da área ativa"></div>
       <div id="playhead"></div>
     </div>
 
@@ -62,12 +73,18 @@
       <label>Fim <input id="txtOut" class="time" value="00:00.000" spellcheck="false"></label>
       <span class="muted">Duração <b id="lblDuration">00:00.000</b></span>
       <span class="sep"></span>
+      <span class="muted">Área <b id="lblArea">1/1</b></span>
+      <span class="sep"></span>
       <label>Recorte X <input id="txtX" class="num" type="number" step="2" min="0"></label>
       <label>Y <input id="txtY" class="num" type="number" step="2" min="0"></label>
       <label>W <input id="txtW" class="num" type="number" step="2" min="16"></label>
       <label>H <input id="txtH" class="num" type="number" step="2" min="16"></label>
       <span class="sep"></span>
       <span class="muted">Saída <b id="lblOutput">—</b></span>
+      <label id="audioWrap" hidden title="A primeira faixa é a que os players e as redes usam como padrão">
+        Áudio primário
+        <select id="primaryAudio"></select>
+      </label>
       <label class="check" title="Copia o áudio quando já é AAC (sem recodificar)">
         <input type="checkbox" id="chkCopyAudio"> Copiar áudio
       </label>
@@ -78,6 +95,7 @@
           <option value="embed">embutida</option>
           <option value="burn">queimada</option>
         </select>
+        <span id="subtitleStale" class="badge" hidden>desatualizada</span>
       </label>
     </div>
 

@@ -111,6 +111,8 @@ fn export(tools: &Tools, source: &Path, force_x264: bool, has_audio: bool) -> Pa
         subtitle_mode: SubtitleMode::None,
         subtitle_file: None,
         subtitle_language: String::new(),
+        primary_audio: None,
+        segments: Vec::new(),
         force_x264,
     };
 
@@ -226,6 +228,8 @@ fn cancel_leaves_no_output_and_no_part_file() {
         subtitle_mode: SubtitleMode::None,
         subtitle_file: None,
         subtitle_language: String::new(),
+        primary_audio: None,
+        segments: Vec::new(),
         force_x264: true,
     };
 
@@ -332,6 +336,8 @@ fn rotation_picks_the_quadrant_the_preview_shows() {
         subtitle_mode: SubtitleMode::None,
         subtitle_file: None,
         subtitle_language: String::new(),
+        primary_audio: None,
+        segments: Vec::new(),
         force_x264: true,
     };
     let destination = export_job::next_free_destination(&rotated).expect("destination");
@@ -355,6 +361,119 @@ fn rotation_picks_the_quadrant_the_preview_shows() {
         centre.1 > 100 && centre.0 < 80 && centre.2 < 80,
         "display top-left should be green, got {centre:?}"
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn concatenated_areas_join_into_one_clip_with_the_primary_audio_first() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("concat");
+
+    // Two audio tracks with different languages, so the order in the output is measurable.
+    let source = dir.join("multi.mp4");
+    run(
+        &tools.ffmpeg,
+        &[
+            "-y", "-hide_banner", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=0x2E6DB4:s=640x360:r=25:d=6",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+            "-f", "lavfi", "-i", "sine=frequency=880:duration=6",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "96k",
+            "-metadata:s:a:0", "language=eng",
+            "-metadata:s:a:1", "language=por",
+            source.to_str().unwrap(),
+        ],
+    );
+
+    let mut request = ExportRequest {
+        source: source.to_string_lossy().into_owned(),
+        start_seconds: 0.0,
+        end_seconds: 1.0,
+        crop: RectI::new(0, 0, 640, 360),
+        display_size: SizeI::new(640, 360),
+        output_size: SizeI::new(360, 640),
+        rotation: 0,
+        audio_streams: vec![
+            clipcrop_core::ffprobe::AudioStream {
+                index: 0,
+                codec: "aac".into(),
+                channels: 1,
+                language: Some("eng".into()),
+                title: None,
+            },
+            clipcrop_core::ffprobe::AudioStream {
+                index: 1,
+                codec: "aac".into(),
+                channels: 1,
+                language: Some("por".into()),
+                title: None,
+            },
+        ],
+        copy_audio: false,
+        format: clipcrop_core::export_job::OutputFormat::Mp4,
+        gif_fps: clipcrop_core::export_job::GIF_FPS,
+        gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_file: None,
+        subtitle_language: String::new(),
+        // The second track is the one the user picked as primary.
+        primary_audio: Some(1),
+        segments: vec![
+            // 1.0 s from the left half, 1.5 s from the right half: 2.5 s in total.
+            export_job::Segment::new(0.5, 1.5, RectI::new(0, 0, 320, 360)),
+            export_job::Segment::new(3.0, 4.5, RectI::new(320, 0, 320, 360)),
+        ],
+        force_x264: true,
+    };
+    request.output_size = SizeI::new(320, 360);
+
+    let destination = export_job::next_free_destination(&source).expect("destination");
+    let part = export_job::part_path(&destination);
+    let args = export_job::build_args(&request, &part.to_string_lossy());
+    let outcome = ffmpeg::run_export(
+        &tools.ffmpeg,
+        &args,
+        Arc::new(AtomicBool::new(false)),
+        &mut |_| {},
+    )
+    .expect("export ran");
+    assert!(outcome.success, "{}", outcome.stderr_tail);
+    std::fs::rename(&part, &destination).expect("rename");
+
+    let info = ffprobe::probe(&tools.ffprobe, &destination.to_string_lossy()).expect("probe");
+    assert_eq!((info.display_width(), info.display_height()), (320, 360));
+    assert!(
+        (info.duration - 2.5).abs() < 0.25,
+        "segments must be joined, got {} s",
+        info.duration
+    );
+    assert_eq!(info.audio_streams.len(), 2, "both tracks survive the concat");
+
+    // Track order and disposition come straight from ffprobe.
+    let mut cmd = std::process::Command::new(&tools.ffprobe);
+    cmd.args([
+        "-v", "error", "-of", "json",
+        "-show_entries", "stream=codec_type:stream_tags=language:stream_disposition=default",
+        destination.to_str().unwrap(),
+    ]);
+    let raw = cmd.output().expect("ffprobe ran");
+    let text = String::from_utf8_lossy(&raw.stdout);
+    let json: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let audio: Vec<&serde_json::Value> = json["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["codec_type"] == "audio")
+        .collect();
+
+    assert_eq!(audio.len(), 2, "{text}");
+    assert_eq!(audio[0]["tags"]["language"], "por", "primary must be first: {text}");
+    assert_eq!(audio[1]["tags"]["language"], "eng", "{text}");
+    assert_eq!(audio[0]["disposition"]["default"], 1, "{text}");
+    assert_eq!(audio[1]["disposition"]["default"], 0, "{text}");
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -405,6 +524,8 @@ fn odd_geometry_and_unicode_paths_still_export() {
         subtitle_mode: SubtitleMode::None,
         subtitle_file: None,
         subtitle_language: String::new(),
+        primary_audio: None,
+        segments: Vec::new(),
         force_x264: true,
     };
 

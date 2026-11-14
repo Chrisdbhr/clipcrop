@@ -42,6 +42,35 @@ pub const GIF_FPS: u32 = 15;
 /// Default GIF width cap. GIFs are huge; this keeps a 10 s clip in the low megabytes.
 pub const GIF_MAX_WIDTH: i32 = 480;
 
+/// One piece of a multi-area export: a time range plus the rectangle to keep from it.
+///
+/// Several segments are concatenated, in the order given, into a single output. Each one may carry
+/// its own burned subtitle file, whose timings are relative to the segment start.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Segment {
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub crop: RectI,
+    /// ASS file burned into this segment, after the geometry work.
+    #[serde(default)]
+    pub subtitle_file: Option<String>,
+}
+
+impl Segment {
+    pub const fn new(start_seconds: f64, end_seconds: f64, crop: RectI) -> Self {
+        Self {
+            start_seconds,
+            end_seconds,
+            crop,
+            subtitle_file: None,
+        }
+    }
+
+    pub fn duration(&self) -> f64 {
+        (self.end_seconds - self.start_seconds).max(0.0)
+    }
+}
+
 /// Everything needed to turn a selection into an ffmpeg command line.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExportRequest {
@@ -70,6 +99,12 @@ pub struct ExportRequest {
     /// ISO 639-2 code written on the embedded track.
     #[serde(default)]
     pub subtitle_language: String,
+    /// Source index of the track that must come out first, so players and networks pick it.
+    #[serde(default)]
+    pub primary_audio: Option<u32>,
+    /// Areas to concatenate. With one or none, the single `crop`/`start`/`end` path is used.
+    #[serde(default)]
+    pub segments: Vec<Segment>,
 }
 
 impl ExportRequest {
@@ -212,11 +247,239 @@ pub fn build_gif_filters(r: &ExportRequest) -> String {
     )
 }
 
+/// Audio tracks in output order: the chosen primary first, the rest in source order.
+///
+/// The order of `-map` decides the order of the tracks in the output, and players (and every
+/// social network) take the first one as the default. Reordering is therefore the whole feature.
+pub fn ordered_audio(r: &ExportRequest) -> Vec<&AudioStream> {
+    let mut ordered: Vec<&AudioStream> = r.audio_streams.iter().collect();
+    if let Some(primary) = r.primary_audio
+        && let Some(position) = ordered.iter().position(|s| s.index == primary)
+    {
+        let stream = ordered.remove(position);
+        ordered.insert(0, stream);
+    }
+    ordered
+}
+
 /// Builds the argv for one export.
 pub fn build_args(r: &ExportRequest, destination: &str) -> Vec<String> {
+    if r.segments.len() > 1 {
+        return match r.format {
+            OutputFormat::Gif => build_concat_gif_args(r, destination),
+            OutputFormat::Mp4 => build_concat_mp4_args(r, destination),
+        };
+    }
     match r.format {
         OutputFormat::Gif => build_gif_args(r, destination),
         OutputFormat::Mp4 => build_mp4_args(r, destination),
+    }
+}
+
+/// Video chain for one segment: trim, crop, fit to the output size, optional burned captions.
+fn segment_chain(r: &ExportRequest, seg: &Segment, index: usize, burn: bool) -> String {
+    let mut chain = format!(
+        "[v{index}s]trim=start={}:end={},setpts=PTS-STARTPTS",
+        num(seg.start_seconds),
+        num(seg.end_seconds)
+    );
+
+    let full = is_full_frame(seg.crop, r.display_size);
+    if !full {
+        chain.push_str(&format!(
+            ",crop={}:{}:{}:{}",
+            seg.crop.w, seg.crop.h, seg.crop.x, seg.crop.y
+        ));
+    }
+
+    let crop_size = if full {
+        SizeI::new(
+            even_down(r.display_size.w as f64),
+            even_down(r.display_size.h as f64),
+        )
+    } else {
+        SizeI::new(seg.crop.w, seg.crop.h)
+    };
+
+    // Concatenation needs identical frames. A segment with another aspect is fitted and padded
+    // instead of stretched, so nobody gets a distorted face.
+    if crop_size != r.output_size {
+        chain.push_str(&format!(
+            ",scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+            w = r.output_size.w,
+            h = r.output_size.h
+        ));
+    }
+
+    chain.push_str(",setsar=1");
+
+    if burn
+        && let Some(path) = seg.subtitle_file.as_ref().filter(|p| !p.trim().is_empty())
+    {
+        chain.push_str(&format!(",subtitles={}", escape_filter_path(path)));
+    }
+
+    chain.push_str(&format!("[v{index}]"));
+    chain
+}
+
+/// Filter graph that concatenates every segment, plus the `-map` targets it produces.
+///
+/// One input is reused by several chains, so each stream is `split`/`asplit` first: ffmpeg
+/// refuses to consume the same stream twice.
+fn concat_graph(r: &ExportRequest, format: OutputFormat) -> (String, Vec<String>) {
+    let n = r.segments.len();
+    let mut chains: Vec<String> = Vec::new();
+
+    let video_outs: String = (0..n).map(|i| format!("[v{i}s]")).collect();
+    chains.push(format!("[0:v]split={n}{video_outs}"));
+
+    let burn = r.subtitle_mode == SubtitleMode::Burn;
+    for (index, segment) in r.segments.iter().enumerate() {
+        chains.push(segment_chain(r, segment, index, burn));
+    }
+
+    let video_ins: String = (0..n).map(|i| format!("[v{i}]")).collect();
+    chains.push(format!("{video_ins}concat=n={n}:v=1:a=0[vcat]"));
+
+    let mut maps: Vec<String> = Vec::new();
+
+    match format {
+        OutputFormat::Mp4 => maps.push("[vcat]".into()),
+        OutputFormat::Gif => {
+            let cap = if r.gif_max_width > 0 {
+                r.gif_max_width
+            } else {
+                GIF_MAX_WIDTH
+            };
+            // Never upscale, and keep the width even for the palette.
+            let width = even_down(cap.min(r.output_size.w.max(2)) as f64).max(2);
+            let fps = if r.gif_fps > 0 { r.gif_fps } else { GIF_FPS };
+            chains.push(format!(
+                "[vcat]scale={width}:-2:flags=lanczos,fps={fps},setsar=1,split[a][b]"
+            ));
+            chains.push("[a]palettegen=stats_mode=diff[p]".into());
+            chains.push(
+                "[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle[gif]".into(),
+            );
+            maps.push("[gif]".into());
+        }
+    }
+
+    if format == OutputFormat::Mp4 {
+        for stream in ordered_audio(r) {
+            let track = stream.index;
+            let split_outs: String = (0..n).map(|i| format!("[a{track}s{i}]")).collect();
+            chains.push(format!("[0:a:{track}]asplit={n}{split_outs}"));
+
+            for (index, segment) in r.segments.iter().enumerate() {
+                chains.push(format!(
+                    "[a{track}s{index}]atrim=start={}:end={},asetpts=PTS-STARTPTS[a{track}i{index}]",
+                    num(segment.start_seconds),
+                    num(segment.end_seconds)
+                ));
+            }
+
+            let ins: String = (0..n).map(|i| format!("[a{track}i{i}]")).collect();
+            chains.push(format!("{ins}concat=n={n}:v=0:a=1[a{track}out]"));
+            maps.push(format!("[a{track}out]"));
+        }
+    }
+
+    (chains.join(";"), maps)
+}
+
+fn build_concat_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-nostdin".into()];
+    args.push("-i".into());
+    args.push(r.source.clone());
+
+    let (graph, maps) = concat_graph(r, OutputFormat::Mp4);
+    args.push("-filter_complex".into());
+    args.push(graph);
+    for map in maps {
+        args.push("-map".into());
+        args.push(map);
+    }
+
+    push_video_codec(&mut args, r.force_x264);
+
+    let ordered = ordered_audio(r);
+    for (out_index, stream) in ordered.iter().enumerate() {
+        args.push(format!("-c:a:{out_index}"));
+        args.push("aac".into());
+        args.push(format!("-b:a:{out_index}"));
+        args.push(audio_bitrate(stream.channels).into());
+        args.push(format!("-profile:a:{out_index}"));
+        args.push("aac_low".into());
+    }
+    push_audio_tags(&mut args, &ordered);
+
+    args.extend(
+        ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    args.push(destination.to_string());
+    args
+}
+
+fn build_concat_gif_args(r: &ExportRequest, destination: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-nostdin".into()];
+    args.push("-i".into());
+    args.push(r.source.clone());
+
+    let (graph, maps) = concat_graph(r, OutputFormat::Gif);
+    args.push("-filter_complex".into());
+    args.push(graph);
+    for map in maps {
+        args.push("-map".into());
+        args.push(map);
+    }
+
+    args.extend(
+        ["-an", "-loop", "0", "-progress", "pipe:1", "-nostats"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    args.push(destination.to_string());
+    args
+}
+
+fn push_video_codec(args: &mut Vec<String>, force_x264: bool) {
+    let options: [&str; 6] = if force_x264 {
+        [
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20",
+        ]
+    } else {
+        [
+            "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
+        ]
+    };
+    args.extend(options.iter().map(|s| s.to_string()));
+    if !force_x264 {
+        args.extend(["-cq", "21", "-b:v", "0"].iter().map(|s| s.to_string()));
+    }
+    args.extend(
+        ["-profile:v", "high", "-pix_fmt", "yuv420p"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+}
+
+/// Language/title tags plus the default disposition: the first track is what players pick.
+fn push_audio_tags(args: &mut Vec<String>, ordered: &[&AudioStream]) {
+    for (out_index, stream) in ordered.iter().enumerate() {
+        if let Some(language) = &stream.language {
+            args.push(format!("-metadata:s:a:{out_index}"));
+            args.push(format!("language={language}"));
+        }
+        if let Some(title) = &stream.title {
+            args.push(format!("-metadata:s:a:{out_index}"));
+            args.push(format!("title={title}"));
+        }
+        args.push(format!("-disposition:a:{out_index}"));
+        args.push(if out_index == 0 { "default" } else { "0" }.into());
     }
 }
 
@@ -260,10 +523,12 @@ fn build_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
         args.push(r.subtitle_file.clone().unwrap_or_default());
     }
 
-    // Video: exactly one track. Audio: every track, never dropped.
+    let ordered = ordered_audio(r);
+
+    // Video: exactly one track. Audio: every track, never dropped, primary first.
     args.push("-map".into());
     args.push("0:v:0".into());
-    for stream in &r.audio_streams {
+    for stream in &ordered {
         args.push("-map".into());
         args.push(format!("0:a:{}", stream.index));
     }
@@ -277,52 +542,23 @@ fn build_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
         args.push(filters);
     }
 
-    if r.force_x264 {
-        args.extend(
-            [
-                "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-profile:v", "high",
-                "-pix_fmt", "yuv420p",
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
-    } else {
-        args.extend(
-            [
-                "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0",
-                "-profile:v", "high", "-pix_fmt", "yuv420p",
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
-    }
+    push_video_codec(&mut args, r.force_x264);
 
     if r.can_copy_audio() {
         args.extend(["-c:a", "copy"].iter().map(|s| s.to_string()));
     } else {
         // AAC-LC is the only audio codec every player accepts inside MP4.
-        for stream in &r.audio_streams {
-            let index = stream.index;
-            args.push(format!("-c:a:{index}"));
+        for (out_index, stream) in ordered.iter().enumerate() {
+            args.push(format!("-c:a:{out_index}"));
             args.push("aac".into());
-            args.push(format!("-b:a:{index}"));
+            args.push(format!("-b:a:{out_index}"));
             args.push(audio_bitrate(stream.channels).into());
-            args.push(format!("-profile:a:{index}"));
+            args.push(format!("-profile:a:{out_index}"));
             args.push("aac_low".into());
         }
     }
 
-    // Keep the language/title tags of each track.
-    for stream in &r.audio_streams {
-        if let Some(language) = &stream.language {
-            args.push(format!("-metadata:s:a:{}", stream.index));
-            args.push(format!("language={language}"));
-        }
-        if let Some(title) = &stream.title {
-            args.push(format!("-metadata:s:a:{}", stream.index));
-            args.push(format!("title={title}"));
-        }
-    }
+    push_audio_tags(&mut args, &ordered);
 
     // A soft track must be mov_text inside MP4; other text codecs are not portable there.
     if embed_subs {
@@ -431,6 +667,8 @@ mod tests {
             subtitle_mode: SubtitleMode::None,
             subtitle_file: None,
             subtitle_language: String::new(),
+            primary_audio: None,
+            segments: Vec::new(),
         }
     }
 
@@ -723,6 +961,160 @@ mod tests {
 
         assert!(filters.contains("scale=320:-2"));
         assert!(filters.contains("fps=10"));
+    }
+
+    #[test]
+    fn primary_audio_is_mapped_first_and_marked_default() {
+        let mut r = request();
+        r.audio_streams = vec![
+            audio(0, "aac", 2),
+            audio(1, "aac", 2),
+            audio(2, "aac", 6),
+        ];
+        r.primary_audio = Some(2);
+
+        let args = build_args(&r, "out.mp4");
+        let line = args.join(" ");
+
+        // The chosen track is mapped before the others, so it becomes track 0 of the output.
+        let map_a2 = args.iter().position(|a| a == "0:a:2").unwrap();
+        let map_a0 = args.iter().position(|a| a == "0:a:0").unwrap();
+        assert!(map_a2 < map_a0, "primary must come first: {line}");
+
+        // Encoding options follow the OUTPUT index, not the source one.
+        assert!(line.contains("-c:a:0 aac -b:a:0 384k"), "{line}");
+        assert!(line.contains("-c:a:1 aac -b:a:1 192k"), "{line}");
+        assert!(line.contains("-c:a:2 aac -b:a:2 192k"), "{line}");
+
+        assert!(line.contains("-disposition:a:0 default"), "{line}");
+        assert!(line.contains("-disposition:a:1 0"), "{line}");
+        assert!(line.contains("-disposition:a:2 0"), "{line}");
+    }
+
+    #[test]
+    fn primary_audio_keeps_tags_on_the_reordered_track() {
+        let mut r = request();
+        r.audio_streams = vec![
+            AudioStream {
+                index: 0,
+                codec: "aac".into(),
+                channels: 2,
+                language: Some("eng".into()),
+                title: None,
+            },
+            AudioStream {
+                index: 1,
+                codec: "aac".into(),
+                channels: 2,
+                language: Some("por".into()),
+                title: Some("Narração".into()),
+            },
+        ];
+        r.primary_audio = Some(1);
+
+        let line = build_args(&r, "out.mp4").join(" ");
+        assert!(line.contains("-metadata:s:a:0 language=por"), "{line}");
+        assert!(line.contains("-metadata:s:a:0 title=Narração"), "{line}");
+        assert!(line.contains("-metadata:s:a:1 language=eng"), "{line}");
+    }
+
+    #[test]
+    fn unknown_primary_audio_leaves_the_order_alone() {
+        let mut r = request();
+        r.audio_streams = vec![audio(0, "aac", 2), audio(1, "aac", 2)];
+        r.primary_audio = Some(9);
+        let args = build_args(&r, "out.mp4");
+        let map_a0 = args.iter().position(|a| a == "0:a:0").unwrap();
+        let map_a1 = args.iter().position(|a| a == "0:a:1").unwrap();
+        assert!(map_a0 < map_a1);
+    }
+
+    fn two_segments() -> ExportRequest {
+        let mut r = request();
+        r.output_size = SizeI::new(1080, 1920);
+        r.display_size = SizeI::new(1920, 1080);
+        r.segments = vec![
+            Segment::new(1.0, 2.5, RectI::new(100, 0, 608, 1080)),
+            Segment::new(5.0, 6.0, RectI::new(900, 0, 608, 1080)),
+        ];
+        r
+    }
+
+    #[test]
+    fn several_segments_use_one_concat_graph() {
+        let r = two_segments();
+        let args = build_args(&r, "out.mp4");
+        let line = args.join(" ");
+
+        assert!(line.contains("-filter_complex"), "{line}");
+        assert!(!line.contains("-vf"), "concat uses the graph, not -vf");
+        assert!(!line.contains("-ss"), "trimming happens inside the graph");
+
+        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert!(graph.contains("split=2"), "{graph}");
+        assert!(graph.contains("trim=start=1:end=2.5"), "{graph}");
+        assert!(graph.contains("trim=start=5:end=6"), "{graph}");
+        assert!(graph.contains("crop=608:1080:100:0"), "{graph}");
+        assert!(graph.contains("crop=608:1080:900:0"), "{graph}");
+        assert!(graph.contains("concat=n=2:v=1:a=0[vcat]"), "{graph}");
+        assert!(graph.contains("asplit=2"), "{graph}");
+        assert!(graph.contains("concat=n=2:v=0:a=1[a0out]"), "{graph}");
+
+        assert!(line.contains("-map [vcat]"), "{line}");
+        assert!(line.contains("-map [a0out]"), "{line}");
+    }
+
+    #[test]
+    fn concat_fits_every_segment_to_the_output_size_without_stretching() {
+        let mut r = two_segments();
+        r.segments[1].crop = RectI::new(900, 0, 640, 640); // square, unlike the first
+        let args = build_args(&r, "out.mp4");
+        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+
+        assert!(
+            graph.contains("scale=1080:1920:force_original_aspect_ratio=decrease"),
+            "{graph}"
+        );
+        assert!(graph.contains("pad=1080:1920:(ow-iw)/2:(oh-ih)/2"), "{graph}");
+    }
+
+    #[test]
+    fn concat_burns_each_segment_subtitle() {
+        let mut r = two_segments();
+        r.subtitle_mode = SubtitleMode::Burn;
+        r.segments[0].subtitle_file = Some(r"C:\videos\a.ass".into());
+        r.segments[1].subtitle_file = Some(r"C:\videos\b.ass".into());
+
+        let args = build_args(&r, "out.mp4");
+        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+
+        assert!(graph.contains(r"subtitles='C\:/videos/a.ass'"), "{graph}");
+        assert!(graph.contains(r"subtitles='C\:/videos/b.ass'"), "{graph}");
+    }
+
+    #[test]
+    fn concat_gif_ends_in_a_palette() {
+        let mut r = two_segments();
+        r.format = OutputFormat::Gif;
+        let args = build_args(&r, "out.gif");
+        let line = args.join(" ");
+        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+
+        assert!(graph.contains("palettegen"), "{graph}");
+        assert!(graph.contains("paletteuse"), "{graph}");
+        assert!(graph.contains("concat=n=2:v=1:a=0[vcat]"), "{graph}");
+        assert!(line.contains("-map [gif]"), "{line}");
+        assert!(line.contains("-an"), "{line}");
+        assert!(!line.contains("asplit"), "gif has no audio: {line}");
+    }
+
+    #[test]
+    fn a_single_segment_keeps_the_simple_path() {
+        let mut r = request();
+        r.segments = vec![Segment::new(2.0, 6.0, RectI::new(0, 0, 1920, 1080))];
+        let line = build_args(&r, "out.mp4").join(" ");
+        assert!(!line.contains("-filter_complex"), "{line}");
+        assert!(line.contains("-ss 2 -to 6"), "{line}");
     }
 
     #[test]

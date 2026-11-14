@@ -147,6 +147,8 @@ pub fn selftest(clip: Option<String>) -> i32 {
                     subtitle_mode: SubtitleMode::None,
                     subtitle_file: None,
                     subtitle_language: String::new(),
+                    primary_audio: None,
+                    segments: Vec::new(),
                 };
                 let out = dir.join("selftest_clip.mp4");
                 let args = export_job::build_args(&request, &out.to_string_lossy());

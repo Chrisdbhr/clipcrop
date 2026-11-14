@@ -8,19 +8,45 @@ The button downloads the newest release. The badge shows which version that is, 
 
 ## How it works
 
-Open a clip, then work on the timeline and on the preview.
+Open a clip, then work on the timeline and on the preview. The crop starts as the largest 9:16 rectangle, because that is the shape short-form video wants.
 
-- Left click on the timeline sets the start and moves the playhead there. Right click sets the end. Middle click or Shift+left moves the playhead without touching the selection.
-- Drag a handle on the crop rectangle to resize it. Guides for 16:9, 4:3, 1:1 and 9:16 appear while you drag and snap within 5%. Hold Shift to keep the ratio you started with, Alt to grow from the centre.
-- Space plays the selection with sound. I and O set the start and end from the keyboard.
-- Ctrl+Z undoes, Ctrl+Y redoes.
-- Opening a clip starts playing. Releasing the start marker plays from the new start; releasing the end marker plays the last two seconds, so the cut frame is seen and heard.
+### Areas
+
+An area is a rectangle plus its own time range. Save renders **every area, in time order, joined into one file** — that is how several small moments become a single clip.
+
+- **Shift+drag on the picture** draws another area. It inherits the active area's time range.
+- **Shift+drag on the timeline** creates an area over the dragged range, with the active area's rectangle.
+- **Ctrl+click** an area (on the picture or on the timeline) deletes it. The last one cannot be deleted.
+- Left click inside an area scrubs. Right click inside it selects and plays that area.
+- Left click outside an area moves the nearest area's start to the click; right click does the same for its end.
+- `N` adds an area after the active one, `Tab` cycles, `1`–`9` jump straight to one, `Delete` removes the active one.
+
+### Crop
+
+- Drag a handle to resize. The default grows the rectangle **from its centre**; holding **Alt** anchors the opposite edge instead.
+- **Shift** keeps the ratio the drag started with. Guides for 16:9, 4:3, 1:1 and 9:16 appear while you drag and snap within 5%.
+- `R` puts the active area back to 9:16.
+
+### Playback
+
+- Space plays the active area with sound. `I` and `O` set its start and end from the keyboard.
+- Ctrl+Z undoes, Ctrl+Y redoes — across areas, crops, ranges and the playhead.
+- Opening a clip starts playing. Releasing a start marker plays from the new start; releasing an end marker plays the last two seconds, so the cut frame is seen and heard.
+- After transcribing, playing with **queimada** selected draws the caption exactly where the export will burn it.
 
 Save writes `<name>_clip.mp4` beside the source and never overwrites. The GIF button writes `<name>_clip.gif` at 480 px wide, 15 fps, no audio, with burned captions if you asked for them.
+
+The hint line at the bottom follows the pointer: crop shortcuts over the picture, timeline shortcuts over the timeline.
+
+The **⚙** button opens the settings: the Windows context-menu entry (“Editar com ClipCrop”), plus the version, the encoder and the log path.
 
 ## Output
 
 The MP4 uses H.264 High profile in yuv420p with faststart. Every audio track is kept: the probe lists them all and each one is mapped, re-encoded to AAC-LC when the source codec is not safe inside MP4 (AC3, DTS, Opus, Vorbis). Language tags survive. A three track file comes out with three tracks.
+
+When the source has more than one track, **Áudio primário** picks which one comes out first: players and social networks take the first track as the default, so that is the one they will play. The chosen track is also flagged `default` in the container.
+
+Several areas are joined with one `filter_complex`: each segment is trimmed, cropped and fitted to the first area's size (scaled, then padded if the aspect differs, never stretched), and the audio tracks are concatenated per track. One area keeps the simple `-ss`/`-to` path, which is faster and can stream-copy AAC audio.
 
 ## Releases
 
@@ -37,7 +63,9 @@ The release body is built from the commits themselves, grouped into Features, Fi
 
 ## Subtitles
 
-The **Transcrever** button lights up when the app finds faster-whisper. It transcribes the current selection and writes `<name>_clip.srt` and `<name>_clip.ass` beside the source.
+The **Transcrever** button lights up when the app finds faster-whisper. It transcribes the **active area** and writes `<name>_clip.srt` and `<name>_clip.ass` beside the source (`_area2`, `_area3` for the others). Each area keeps its own captions, and a multi-area export burns each one into its own segment.
+
+If the start of an area moves after transcribing, every caption would shift, so the Legenda selector shows a **desatualizada** badge and Save refuses until you transcribe again. Moving only the end is harmless and allowed.
 
 Lookup order: `whisper.json` next to the executable (or in `%APPDATA%\ClipCrop`), then `CLIPCROP_WHISPER_PYTHON`, `CLIPCROP_WHISPER_MODEL` and `CLIPCROP_WHISPER_LANGUAGE`, then `python` on PATH. A config file looks like this:
 
@@ -45,7 +73,7 @@ Lookup order: `whisper.json` next to the executable (or in `%APPDATA%\ClipCrop`)
 { "python": "C:\\path\\.venv\\Scripts\\python.exe", "model": "medium", "language": "pt" }
 ```
 
-The **Legenda** selector decides how the text reaches the video: `embutida` adds a soft `mov_text` track you can turn off in the player, `queimada` draws it into the picture.
+The **Legenda** selector decides how the text reaches the video: `embutida` adds a soft `mov_text` track you can turn off in the player, `queimada` draws it into the picture. Embedded tracks need a single area; burned captions work with any number.
 
 Burned captions follow the TikTok safe zone on vertical video. The block sits at 62% of the height, which clears the 130 px top bar and the 484 px bottom UI of a 1080x1920 frame, with 8% side margins and at most 3 words per caption. Horizontal video gets a normal lower third instead.
 
