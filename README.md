@@ -2,7 +2,7 @@
 
 Cut one range out of a video, crop a rectangle, save the result next to the source. ffmpeg does the encoding.
 
-[![Baixar](https://img.shields.io/badge/baixar-v0.2.0-4f9be0?style=for-the-badge)](https://github.com/Chrisdbhr/clipcrop/releases/latest)
+[![Baixar](https://img.shields.io/badge/baixar-v0.2.1-4f9be0?style=for-the-badge)](https://github.com/Chrisdbhr/clipcrop/releases/latest)
 
 The button downloads the newest release. The badge shows which version that is, and the release workflow updates it on every tag.
 
