@@ -16,12 +16,14 @@ An area is a rectangle plus its own time range. Save renders **every area, in ti
 
 - **Shift+drag on the picture** draws another area. It inherits the active area's time range.
 - **Shift+drag on the timeline** creates an area over the dragged range, with the active area's rectangle.
-- **Ctrl+click** an area (on the picture or on the timeline) deletes it. The last one cannot be deleted.
-- Left click inside an area scrubs. Right click inside it selects and plays that area.
-- Left click outside an area moves the nearest area's start to the click; right click does the same for its end.
+- **Ctrl+click** an area (on the picture or on the timeline) deletes it. Holding Ctrl over a band turns it transparent with a red outline first, so you see what the click would remove. The last area cannot be deleted.
+- Left click inside an area moves that area's start to the click; right click moves its end. Middle click only moves the playhead and starts playback where you release it.
+- Left click outside every area moves the nearest area's start to the click; right click does the same for its end.
 - `N` adds an area after the active one, `Tab` cycles, `1`–`9` jump straight to one, `Delete` removes the active one.
 
-Each band shows its own length, milliseconds included, and changes colour as it grows: **yellow** past 30 s, **orange** past 60 s, **red** past 90 s. These are suggestions for vertical feeds, not platform limits — YouTube Shorts accepts up to 180 s, Instagram Reels 3 min and TikTok 10 min. The thresholds live in `LENGTH_WARN`, `LENGTH_LONG` and `LENGTH_OVER` in `ui/app.js`.
+Each band shows its own length, milliseconds included, and changes colour as it grows: **yellow** past 30 s, **orange** past 60 s, **red** past 90 s. A band too narrow to print the text shows the same value in an instant tooltip on hover. These are suggestions for vertical feeds, not platform limits — YouTube Shorts accepts up to 180 s, Instagram Reels 3 min and TikTok 10 min. The thresholds live in `LENGTH_WARN`, `LENGTH_LONG` and `LENGTH_OVER` in `ui/app.js`.
+
+The strip under the timeline is a read-only summary, not a form: the active area, its length with the same colour hint, the crop size, and the source's dimensions, frame rate and full length. The only controls there are **Áudio** and **Legenda**.
 
 ### Crop
 
@@ -46,7 +48,9 @@ The **⚙** button opens the settings: the Windows context-menu entry (“Editar
 
 The MP4 uses H.264 High profile in yuv420p with faststart. Every audio track is kept: the probe lists them all and each one is mapped, re-encoded to AAC-LC when the source codec is not safe inside MP4 (AC3, DTS, Opus, Vorbis). Language tags survive. A three track file comes out with three tracks.
 
-When the source has more than one track, **Áudio primário** picks which one comes out first: players and social networks take the first track as the default, so that is the one they will play. The chosen track is also flagged `default` in the container.
+When the source has more than one track, **Áudio** picks which one comes out first: players and social networks take the first track as the default, so that is the one they will play. The chosen track is also flagged `default` in the container, and the preview remuxes the file on the fly so the same track is what you hear while editing.
+
+There is no "copy audio" switch. Audio is stream-copied whenever every track is already AAC — lossless and instant — and re-encoded to AAC-LC only when the source codec would not play inside MP4.
 
 Several areas are joined with one `filter_complex`: each segment is trimmed, cropped and fitted to the first area's size (scaled, then padded if the aspect differs, never stretched), and the audio tracks are concatenated per track. One area keeps the simple `-ss`/`-to` path, which is faster and can stream-copy AAC audio.
 

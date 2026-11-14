@@ -34,6 +34,8 @@ const state = {
   active: 0,
   nextAreaId: 2,
   hover: null,          // 'video' | 'timeline' | null — decides the hint line
+  hoverBand: -1,        // area under the pointer on the timeline, for Ctrl-to-delete
+  ctrlDown: false,      // Ctrl held: a click on a band would delete it
   busy: false,
   playing: false,
   drag: null,           // { kind, handle, startCrop, originX, originY, startTrim }
@@ -73,6 +75,7 @@ const subtitlePreview = el('subtitlePreview');
 const timeline = el('timeline');
 const track = el('track');
 const bands = el('bands');
+const bandTip = el('bandTip');
 const inHandle = el('inHandle');
 const outHandle = el('outHandle');
 const playhead = el('playhead');
@@ -104,16 +107,10 @@ const ui = {
   audioWrap: el('audioWrap'),
   cancel: el('btnCancel'),
   encoder: el('encoder'),
-  copyAudio: el('chkCopyAudio'),
-  txtIn: el('txtIn'),
-  txtOut: el('txtOut'),
-  txtX: el('txtX'),
-  txtY: el('txtY'),
-  txtW: el('txtW'),
-  txtH: el('txtH'),
   areaLabel: el('lblArea'),
   duration: el('lblDuration'),
   output: el('lblOutput'),
+  mediaLabel: el('lblMedia'),
   progressWrap: el('progressWrap'),
   progress: el('progress'),
   hint: el('hint'),
@@ -473,21 +470,25 @@ function renderGuides() {
   }
 }
 
+/** Seconds to pixels on the timeline, at the current width. */
+function timeToPx(t) {
+  const d = duration();
+  return d > 0 ? (t / d) * track.clientWidth : 0;
+}
+
 function renderTimeline() {
   if (!state.media) {
     timeline.hidden = true;
+    bandTip.hidden = true;
     return;
   }
   timeline.hidden = false;
-  const d = duration();
-  const width = track.clientWidth;
-  const toPx = (t) => (d > 0 ? (t / d) * width : 0);
 
-  renderBands(toPx);
+  renderBands(timeToPx);
 
-  inHandle.style.left = `${10 + toPx(state.trimIn)}px`;
-  outHandle.style.left = `${10 + toPx(state.trimOut)}px`;
-  playhead.style.left = `${10 + toPx(state.playhead)}px`;
+  inHandle.style.left = `${10 + timeToPx(state.trimIn)}px`;
+  outHandle.style.left = `${10 + timeToPx(state.trimOut)}px`;
+  playhead.style.left = `${10 + timeToPx(state.playhead)}px`;
   renderSubtitlePreview();
 }
 
@@ -527,13 +528,16 @@ function lengthClass(seconds) {
   return '';
 }
 
+/** Below this width a band cannot print its own length, so a tooltip takes over. */
+const BAND_LABEL_ROOM = 46;
+
 /** Applies the length colour to one band and writes its label. */
-function decorateBand(node, seconds, width, labelRoom) {
+function decorateBand(node, seconds, width) {
   node.classList.toggle('warn', seconds > LENGTH_WARN && seconds <= LENGTH_LONG);
   node.classList.toggle('long', seconds > LENGTH_LONG && seconds <= LENGTH_OVER);
   node.classList.toggle('over', seconds > LENGTH_OVER);
   node.querySelector('.band-label').textContent =
-    width >= labelRoom ? shortDuration(seconds) : '';
+    width >= BAND_LABEL_ROOM ? shortDuration(seconds) : '';
 }
 
 /** One band per area, plus the one being drawn with Shift+drag. */
@@ -549,17 +553,16 @@ function renderBands(toPx) {
     bands.appendChild(node);
   }
 
-  // Below this the label would be clipped, so it is simply left out.
-  const labelRoom = 46;
-
   state.areas.forEach((a, index) => {
     const node = bands.children[index];
     node.classList.toggle('active', index === state.active);
     node.classList.remove('drawing');
+    // Ctrl+hover marks the area a click would delete.
+    node.classList.toggle('deleting', state.ctrlDown && index === state.hoverBand);
     const width = Math.max(1, toPx(a.trimOut) - toPx(a.trimIn));
     node.style.left = `${10 + toPx(a.trimIn)}px`;
     node.style.width = `${width}px`;
-    decorateBand(node, a.trimOut - a.trimIn, width, labelRoom);
+    decorateBand(node, a.trimOut - a.trimIn, width);
   });
 
   if (drawing) {
@@ -568,27 +571,46 @@ function renderBands(toPx) {
     const to = Math.max(drawing.startTime, drawing.endTime);
     const width = Math.max(1, toPx(to) - toPx(from));
     node.classList.add('drawing');
-    node.classList.remove('active');
+    node.classList.remove('active', 'deleting');
     node.style.left = `${10 + toPx(from)}px`;
     node.style.width = `${width}px`;
-    decorateBand(node, to - from, width, labelRoom);
+    decorateBand(node, to - from, width);
   }
+}
+
+/** Width of one area's band, in pixels, at the current timeline scale. */
+function bandWidthPx(area) {
+  const d = duration();
+  const width = track.clientWidth;
+  return d > 0 ? ((area.trimOut - area.trimIn) / d) * width : 0;
+}
+
+/** Shows the length tooltip when the hovered band is too narrow to print it. */
+function renderBandTip() {
+  const index = state.hoverBand;
+  const target = index >= 0 ? state.areas[index] : null;
+  const width = target ? bandWidthPx(target) : 0;
+
+  if (!target || width >= BAND_LABEL_ROOM) {
+    bandTip.hidden = true;
+    return;
+  }
+
+  const d = duration();
+  const left = 10 + (d > 0 ? (target.trimIn / d) * track.clientWidth : 0) + width / 2;
+  bandTip.textContent = shortDuration(target.trimOut - target.trimIn);
+  bandTip.style.left = `${left}px`;
+  bandTip.hidden = false;
 }
 
 function renderFields() {
   const crop = state.crop;
-  ui.txtIn.value = formatTime(state.trimIn);
-  ui.txtOut.value = formatTime(state.trimOut);
-  ui.duration.textContent = formatTime(Math.max(0, state.trimOut - state.trimIn));
-  ui.areaLabel.textContent = `${state.active + 1}/${state.areas.length}`;
+  const length = Math.max(0, state.trimOut - state.trimIn);
 
-  if (document.activeElement !== ui.txtX) ui.txtX.value = crop.x;
-  if (document.activeElement !== ui.txtY) ui.txtY.value = crop.y;
-  if (document.activeElement !== ui.txtW) ui.txtW.value = crop.w;
-  if (document.activeElement !== ui.txtH) ui.txtH.value = crop.h;
-
-  const out = outputSize(crop);
-  ui.output.textContent = `${out.w}×${out.h}`;
+  ui.areaLabel.textContent = `Área ${state.active + 1}/${state.areas.length}`;
+  ui.duration.textContent = shortDuration(length);
+  ui.duration.className = `chip ${lengthClass(length)}`.trim();
+  ui.output.textContent = `${crop.w}×${crop.h}`;
   ui.subtitleStale.hidden = !subtitlesStale();
 }
 
@@ -725,6 +747,7 @@ async function openPath(path) {
     video.src = tauri.core.convertFileSrc(path);
 
     document.title = `ClipCrop — ${path.split(/[\\/]/).pop()}`;
+    showMediaSummary(media);
     setStatus(`${media.displayWidth}×${media.displayHeight} · ${media.fps.toFixed(3)} fps · ${formatTime(media.duration)} · ${media.videoCodec}`);
     renderAll();
 
@@ -736,6 +759,12 @@ async function openPath(path) {
     setStatus(`Não foi possível abrir: ${err}`, true);
     console.error(err);
   }
+}
+
+/** Fills the read-only media chip: dimensions, rate and full length. */
+function showMediaSummary(media) {
+  ui.mediaLabel.textContent =
+    `${media.displayWidth}×${media.displayHeight} · ${media.fps.toFixed(2)} fps · ${formatTime(media.duration)}`;
 }
 
 /** Fills the primary-audio selector; hidden when the clip has a single track. */
@@ -757,6 +786,46 @@ function populateAudio(media) {
 function primaryAudioIndex() {
   const value = ui.primaryAudio.value;
   return value === '' ? null : Number(value);
+}
+
+/**
+ * Swaps the preview to the chosen primary track.
+ *
+ * A <video> element always plays the default track of its container, so the only way to hear the
+ * chosen one is to remux it first. Rust copies the video stream and returns a temp file; the
+ * original stays untouched and is still what the export reads.
+ */
+async function switchPreviewAudio() {
+  if (!state.media || state.busy) return;
+  const primary = primaryAudioIndex();
+  if (primary === null) return;
+
+  const time = video.currentTime;
+  const wasPlaying = state.playing;
+
+  try {
+    const result = await invoke('preview_audio', {
+      path: state.media.path,
+      primaryAudio: primary,
+    });
+
+    if (!result.remuxed) {
+      if (result.detail) setStatus(`Prévia no áudio original: ${result.detail}`, true);
+      else setStatus('Essa faixa já toca como padrão.');
+      return;
+    }
+
+    stopPlayback();
+    video.src = tauri.core.convertFileSrc(result.path);
+    await waitForMetadata();
+    video.currentTime = Math.min(time, video.duration || time);
+    state.playhead = video.currentTime;
+    renderTimeline();
+    if (wasPlaying) await startPlayback(video.currentTime, false);
+    setStatus(`Prévia tocando a faixa ${primary + 1} como primária.`);
+  } catch (err) {
+    setStatus(`Prévia de áudio: ${err}`, true);
+  }
 }
 
 /** Resolves once the video element has metadata, or after a short timeout. */
@@ -1541,7 +1610,6 @@ async function save(format = 'mp4') {
         rotation: state.media.rotation,
         // All tracks travel to Rust; none is dropped on the way.
         audioStreams: state.media.audioStreams || [],
-        copyAudio: ui.copyAudio.checked,
         primaryAudio: primaryAudioIndex(),
         segments: ordered.map((area) => ({
           startSeconds: area.trimIn,
@@ -1561,40 +1629,6 @@ async function save(format = 'mp4') {
     setStatus(`Exportação: ${err}`, true);
     renderAll();
   }
-}
-
-function applyCropFields() {
-  if (!state.media) return;
-  const frame = { w: state.media.displayWidth, h: state.media.displayHeight };
-  const x = Number(ui.txtX.value) || 0;
-  const y = Number(ui.txtY.value) || 0;
-  const w = Number(ui.txtW.value) || 0;
-  const h = Number(ui.txtH.value) || 0;
-  if (w <= 0 || h <= 0) {
-    renderFields();
-    return;
-  }
-  withHistory(() => {
-    state.crop = clampCrop({ x, y, w, h }, frame);
-  });
-  renderCrop();
-  renderFields();
-}
-
-function applyRangeFields() {
-  if (!state.media) return;
-  const from = parseTime(ui.txtIn.value);
-  const to = parseTime(ui.txtOut.value);
-  if (from === null || to === null || to <= from) {
-    renderFields();
-    return;
-  }
-  withHistory(() => {
-    state.trimIn = clampTime(from);
-    state.trimOut = clampTime(to);
-  });
-  renderTimeline();
-  renderFields();
 }
 
 // ------------------------------------------------------------------ events
@@ -1631,15 +1665,7 @@ async function wire() {
   });
   ui.shell.addEventListener('change', () => setShell(ui.shell.checked));
   ui.subtitleMode.addEventListener('change', () => { renderFields(); renderSubtitlePreview(); });
-
-  for (const input of [ui.txtX, ui.txtY, ui.txtW, ui.txtH]) {
-    input.addEventListener('change', applyCropFields);
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { applyCropFields(); input.blur(); } });
-  }
-  for (const input of [ui.txtIn, ui.txtOut]) {
-    input.addEventListener('change', applyRangeFields);
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { applyRangeFields(); input.blur(); } });
-  }
+  ui.primaryAudio.addEventListener('change', switchPreviewAudio);
 
   cropbox.addEventListener('pointerdown', onCropPointerDown);
   cropbox.addEventListener('pointermove', onCropPointerMove);
@@ -1660,11 +1686,22 @@ async function wire() {
   stage.addEventListener('pointerleave', () => {
     if (state.hover === 'video') { state.hover = null; renderHint(); }
   });
-  timeline.addEventListener('pointermove', () => {
+  timeline.addEventListener('pointermove', (event) => {
     if (state.hover !== 'timeline') { state.hover = 'timeline'; renderHint(); }
+    const index = areaAt(timelineTimeAt(event.clientX));
+    if (index !== state.hoverBand) {
+      state.hoverBand = index;
+      renderBands(timeToPx);
+    }
+    renderBandTip();
   });
   timeline.addEventListener('pointerleave', () => {
     if (state.hover === 'timeline') { state.hover = null; renderHint(); }
+    if (state.hoverBand !== -1 || !bandTip.hidden) {
+      state.hoverBand = -1;
+      bandTip.hidden = true;
+      renderBands(timeToPx);
+    }
   });
 
   timeline.addEventListener('pointerdown', onTimelinePointerDown);
@@ -1687,6 +1724,12 @@ async function wire() {
   window.addEventListener('resize', () => { renderCrop(); renderTimeline(); });
 
   document.addEventListener('keydown', (e) => {
+    // Ctrl held over the timeline means "this click deletes the area".
+    if ((e.key === 'Control' || e.key === 'Meta') && !state.ctrlDown) {
+      state.ctrlDown = true;
+      renderBands(timeToPx);
+    }
+
     // Modifiers must take effect without waiting for the next mouse move.
     if ((e.key === 'Alt' || e.key === 'Shift') && state.drag && state.drag.kind === 'crop'
       && state.lastCropPointer) {
@@ -1756,10 +1799,21 @@ async function wire() {
   });
 
   document.addEventListener('keyup', (e) => {
+    if ((e.key === 'Control' || e.key === 'Meta') && state.ctrlDown) {
+      state.ctrlDown = false;
+      renderBands(timeToPx);
+    }
     if ((e.key === 'Alt' || e.key === 'Shift') && state.drag && state.drag.kind === 'crop'
       && state.lastCropPointer) {
       updateCropDrag(state.lastCropPointer.x, state.lastCropPointer.y, e.shiftKey, e.altKey);
     }
+  });
+
+  // A window that loses focus never delivers the keyup: drop the modifier state instead.
+  window.addEventListener('blur', () => {
+    if (!state.ctrlDown) return;
+    state.ctrlDown = false;
+    renderBands(timeToPx);
   });
 
   // Right-click on the timeline is a command (set the end), never a browser menu.
@@ -1928,6 +1982,7 @@ async function runSelfTest(clip) {
     state.nextAreaId = 2;
     state.playhead = 0;
     populateAudio(media);
+    showMediaSummary(media);
     video.src = tauri.core.convertFileSrc(clip);
     renderAll();
 
@@ -1939,6 +1994,23 @@ async function runSelfTest(clip) {
     await check('video metadata', video.videoWidth === media.displayWidth && video.videoHeight === media.displayHeight,
       `${video.videoWidth}x${video.videoHeight}`);
     await check('video duration', Math.abs(video.duration - media.duration) < 0.2, `${video.duration.toFixed(3)}`);
+
+    // The fields bar is a compact readout, not a form.
+    await check('fields bar summarises the area',
+      ui.areaLabel.textContent === `Área 1/${state.areas.length}`
+        && ui.duration.textContent === shortDuration(state.trimOut - state.trimIn)
+        && ui.output.textContent === `${state.crop.w}×${state.crop.h}`
+        && ui.mediaLabel.textContent.includes(`${media.displayWidth}×${media.displayHeight}`),
+      `area="${ui.areaLabel.textContent}" length="${ui.duration.textContent}" `
+        + `out="${ui.output.textContent}" media="${ui.mediaLabel.textContent}"`);
+
+    // The preview command must answer even when there is nothing to remux.
+    const preview = await invoke('preview_audio', {
+      path: clip,
+      primaryAudio: (media.audioStreams[0] || { index: 0 }).index,
+    });
+    await check('preview audio keeps the original when the track is already first',
+      preview.remuxed === false && preview.path === clip, JSON.stringify(preview));
 
     // Audio must be live by default; the self-test mutes right after for the hidden run.
     await check('audio unmuted by default', video.muted === false && video.volume === 1,
@@ -2067,6 +2139,38 @@ async function runSelfTest(clip) {
       `class="${overBand.className}"`);
     state.areas[0].trimOut = keepOut;
     renderAll();
+
+    // Ctrl over a band marks the area a click would delete.
+    state.areas = [areaA(), areaB()];
+    state.active = 0;
+    renderAll();
+    const hover = (fraction) => timeline.dispatchEvent(new PointerEvent('pointermove', {
+      clientX: at(fraction),
+      clientY: fakeRect.top + fakeRect.height / 2,
+      bubbles: true,
+      pointerId: 1,
+    }));
+    hover(0.3);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', bubbles: true }));
+    const hoveredBand = bands.children[0];
+    await check('ctrl+hover outlines the area that would be deleted',
+      state.hoverBand === 0 && hoveredBand.classList.contains('deleting'),
+      `hover=${state.hoverBand} class="${hoveredBand.className}"`);
+    document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control', bubbles: true }));
+    await check('releasing ctrl clears the delete outline',
+      !hoveredBand.classList.contains('deleting'), `class="${hoveredBand.className}"`);
+
+    // A band too narrow for its label gets an instant tooltip instead.
+    state.areas[1].trimIn = media.duration * 0.6;
+    state.areas[1].trimOut = state.areas[1].trimIn + 0.02;
+    renderAll();
+    hover(0.6);
+    await check('a narrow band shows its length in a tooltip',
+      bandTip.hidden === false && bandTip.textContent === shortDuration(0.02),
+      `hidden=${bandTip.hidden} text="${bandTip.textContent}"`);
+    timeline.dispatchEvent(new PointerEvent('pointerleave', { bubbles: true, pointerId: 1 }));
+    await check('the tooltip disappears on leave', bandTip.hidden === true,
+      `hidden=${bandTip.hidden}`);
 
     const areasBefore = state.areas.length;
     fire('pointerdown', 0, at(0.3), { shiftKey: true });
@@ -2321,7 +2425,6 @@ async function runSelfTest(clip) {
       displayHeight: media.displayHeight,
       rotation: media.rotation,
       audioStreams: media.audioStreams || [],
-      copyAudio: false,
       primaryAudio: (media.audioStreams && media.audioStreams.length > 1)
         ? media.audioStreams[media.audioStreams.length - 1].index
         : null,

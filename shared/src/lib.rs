@@ -10,6 +10,7 @@ pub mod ffprobe;
 pub mod icon;
 pub mod job;
 pub mod logging;
+pub mod preview;
 pub mod shell;
 pub mod whisper;
 

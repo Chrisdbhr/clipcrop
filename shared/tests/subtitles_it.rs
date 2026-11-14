@@ -138,7 +138,6 @@ fn base_request(source: &Path, size: SizeI) -> ExportRequest {
         output_size: cm::output_size(0, 0, cm::full_frame(size)),
         rotation: 0,
         audio_streams: Vec::new(),
-        copy_audio: false,
         force_x264: true,
         format: OutputFormat::Mp4,
         gif_fps: export_job::GIF_FPS,

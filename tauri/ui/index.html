@@ -55,27 +55,18 @@
       <div id="inHandle" class="trim" title="Início da área ativa"></div>
       <div id="outHandle" class="trim" title="Fim da área ativa"></div>
       <div id="playhead"></div>
+      <div id="bandTip" hidden></div>
     </div>
 
     <div id="fields">
-      <label>Início <input id="txtIn" class="time" value="00:00.000" spellcheck="false"></label>
-      <label>Fim <input id="txtOut" class="time" value="00:00.000" spellcheck="false"></label>
-      <span class="muted">Duração <b id="lblDuration">00:00.000</b></span>
-      <span class="sep"></span>
-      <span class="muted">Área <b id="lblArea">1/1</b></span>
-      <span class="sep"></span>
-      <label>Recorte X <input id="txtX" class="num" type="number" step="2" min="0"></label>
-      <label>Y <input id="txtY" class="num" type="number" step="2" min="0"></label>
-      <label>W <input id="txtW" class="num" type="number" step="2" min="16"></label>
-      <label>H <input id="txtH" class="num" type="number" step="2" min="16"></label>
-      <span class="sep"></span>
-      <span class="muted">Saída <b id="lblOutput">—</b></span>
-      <label id="audioWrap" hidden title="A primeira faixa é a que os players e as redes usam como padrão">
-        Áudio primário
+      <span class="chip" id="lblArea">Área 1/1</span>
+      <span class="chip" id="lblDuration">0.000s</span>
+      <span class="chip" id="lblOutput">—</span>
+      <span class="chip muted" id="lblMedia">—</span>
+      <span class="spacer"></span>
+      <label id="audioWrap" hidden title="A primeira faixa é a que os players e as redes usam como padrão, e é a que toca no preview">
+        Áudio
         <select id="primaryAudio"></select>
-      </label>
-      <label class="check" title="Copia o áudio quando já é AAC (sem recodificar)">
-        <input type="checkbox" id="chkCopyAudio"> Copiar áudio
       </label>
       <label title="Legenda: embutida vira uma faixa do MP4; queimada é desenhada no vídeo (estilo TikTok em vídeo vertical)">
         Legenda

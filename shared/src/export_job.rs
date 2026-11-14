@@ -85,7 +85,6 @@ pub struct ExportRequest {
     /// Every audio track of the source; all of them are mapped.
     #[serde(default)]
     pub audio_streams: Vec<AudioStream>,
-    pub copy_audio: bool,
     pub force_x264: bool,
     pub format: OutputFormat,
     pub gif_fps: u32,
@@ -117,10 +116,12 @@ impl ExportRequest {
         !self.audio_streams.is_empty()
     }
 
-    /// True when every track is already AAC, so a stream copy is safe.
+    /// True when every track is already AAC, so a stream copy is safe and lossless.
+    ///
+    /// There is no user switch for this: copying is always better when the codec is portable, and
+    /// re-encoding is only there to keep the file playable everywhere.
     pub fn can_copy_audio(&self) -> bool {
-        self.copy_audio
-            && !self.audio_streams.is_empty()
+        !self.audio_streams.is_empty()
             && self
                 .audio_streams
                 .iter()
@@ -659,7 +660,6 @@ mod tests {
             output_size: SizeI::new(1920, 1080),
             rotation: 0,
             audio_streams: vec![audio(0, "aac", 2)],
-            copy_audio: false,
             force_x264: false,
             format: OutputFormat::Mp4,
             gif_fps: GIF_FPS,
@@ -773,7 +773,6 @@ mod tests {
     fn copy_audio_only_when_every_track_is_aac() {
         let mut r = request();
         r.audio_streams = vec![audio(0, "aac", 2), audio(1, "aac", 2)];
-        r.copy_audio = true;
         assert!(r.can_copy_audio());
         assert!(build_args(&r, "out.mp4").join(" ").contains("-c:a copy"));
 
@@ -966,10 +965,11 @@ mod tests {
     #[test]
     fn primary_audio_is_mapped_first_and_marked_default() {
         let mut r = request();
+        // Non-AAC, so the per-track encode options are visible instead of `-c:a copy`.
         r.audio_streams = vec![
-            audio(0, "aac", 2),
-            audio(1, "aac", 2),
-            audio(2, "aac", 6),
+            audio(0, "ac3", 2),
+            audio(1, "ac3", 2),
+            audio(2, "ac3", 6),
         ];
         r.primary_audio = Some(2);
 

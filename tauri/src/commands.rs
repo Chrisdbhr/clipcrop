@@ -10,7 +10,7 @@ use clipcrop_core::crop_math::{self as cm, RectI, SizeI};
 use clipcrop_core::export_job::{self, ExportRequest, OutputFormat, SubtitleMode};
 use clipcrop_core::ffmpeg::{self, Tools};
 use clipcrop_core::ffprobe::{self, AudioStream, MediaInfo};
-use clipcrop_core::{job, logging, shell, whisper};
+use clipcrop_core::{job, logging, preview, shell, whisper};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -276,6 +276,67 @@ pub fn transcribe(
     })
 }
 
+/// What the preview should play after asking for a primary audio track.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewAudio {
+    /// File the webview must play: the remux, or the original when nothing was needed.
+    pub path: String,
+    /// True when `path` is a new file with the chosen track first.
+    pub remuxed: bool,
+    /// Why the remux was skipped or failed; empty when it was unnecessary or worked.
+    pub detail: String,
+}
+
+/// Remuxes the source with `primary_audio` first, so the preview plays the track the export will.
+///
+/// The video stream is copied, never re-encoded. Audio is copied when every track is already AAC
+/// and re-encoded otherwise, which is the same rule the export follows.
+#[tauri::command]
+pub fn preview_audio(
+    state: State<'_, AppState>,
+    path: String,
+    primary_audio: u32,
+) -> Result<PreviewAudio, String> {
+    let tools = state.tools()?;
+    let info = ffprobe::probe(&tools.ffprobe, &path)?;
+
+    // A single track, or the chosen one is already first: the original file is correct.
+    if !preview::needs_remux(&info.audio_streams, primary_audio) {
+        return Ok(PreviewAudio {
+            path,
+            remuxed: false,
+            detail: String::new(),
+        });
+    }
+
+    let dir = std::env::temp_dir().join("clipcrop-preview");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // A fresh name every time: WebView2 keeps the previous file open, so overwriting it would fail
+    // on Windows. The old files stay in %TEMP% and are cleaned by the system.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out = dir.join(format!("preview-{}-{stamp}.mp4", std::process::id()));
+
+    if let Err(detail) = preview::remux(&tools, &path, &info.audio_streams, primary_audio, &out) {
+        log::warn!("preview remux failed: {detail}");
+        return Ok(PreviewAudio {
+            path,
+            remuxed: false,
+            detail,
+        });
+    }
+
+    log::info!("preview remux -> {}", out.display());
+    Ok(PreviewAudio {
+        path: out.to_string_lossy().into_owned(),
+        remuxed: true,
+        detail: String::new(),
+    })
+}
+
 /// Payload the frontend sends to start an export.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -290,7 +351,6 @@ pub struct ExportPayload {
     /// Every audio track of the source (from `probe`); all of them are kept.
     #[serde(default)]
     pub audio_streams: Vec<AudioStream>,
-    pub copy_audio: bool,
     /// "none", "embed" or "burn".
     #[serde(default)]
     pub subtitle_mode: Option<String>,
@@ -391,7 +451,6 @@ pub fn start_export(
         output_size: cm::output_size(0, 0, output_crop),
         rotation: payload.rotation,
         audio_streams: payload.audio_streams.clone(),
-        copy_audio: payload.copy_audio,
         // GIF has no GPU path and no audio.
         force_x264: !nvenc || format == OutputFormat::Gif,
         format,

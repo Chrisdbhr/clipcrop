@@ -37,6 +37,7 @@ pub fn run(uitest: bool, startup: Option<String>) -> Result<(), String> {
             commands::shell_installed,
             commands::whisper_status,
             commands::transcribe,
+            commands::preview_audio,
             commands::report,
             commands::uitest_done,
         ])
@@ -139,7 +140,6 @@ pub fn selftest(clip: Option<String>) -> i32 {
                     output_size: cm::output_size(0, 0, crop),
                     rotation: info.rotation,
                     audio_streams: info.audio_streams.clone(),
-                    copy_audio: false,
                     force_x264: true,
                     format: OutputFormat::Mp4,
                     gif_fps: export_job::GIF_FPS,
