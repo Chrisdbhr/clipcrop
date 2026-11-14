@@ -258,15 +258,6 @@ button.active { outline: 1px solid var(--accent); }
   border-radius: 2px;
 }
 
-#selection {
-  position: absolute;
-  top: 50%;
-  height: 10px;
-  margin-top: -5px;
-  background: var(--accent);
-  border-radius: 2px;
-}
-
 /* One band per area. The active one is solid; the others are dimmer and clickable. */
 #bands {
   position: absolute;
