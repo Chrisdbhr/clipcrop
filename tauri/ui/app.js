@@ -43,6 +43,12 @@ const state = {
   autoPlay: true,
   // Bumped on every start, so a stale requestAnimationFrame loop cannot double up with a new one.
   playToken: 0,
+  // Project persistence: the sidecar file is only written once the current video is fully loaded,
+  // so opening a clip cannot overwrite its saved areas with the default one.
+  projectReady: false,
+  projectPath: '',
+  projectWrite: Promise.resolve(),
+  projectSaveFailed: false,
   drag: null,           // { kind, handle, startCrop, originX, originY, startTrim }
   guide: null,          // { rect, handle, centre, active } while resizing the crop
   lastCropPointer: null, // last pointer position during a crop drag, for modifier changes
@@ -102,6 +108,7 @@ const ui = {
   settingsMenu: el('settingsMenu'),
   settingsClose: el('btnSettingsClose'),
   settingsInfo: el('settingsInfo'),
+  openLog: el('btnOpenLog'),
   shell: el('chkShell'),
   save: el('btnSave'),
   saveGif: el('btnSaveGif'),
@@ -320,6 +327,7 @@ function record(before) {
   history.undo.push(before);
   if (history.undo.length > HISTORY_LIMIT) history.undo.shift();
   history.redo.length = 0;
+  saveProjectNow();
 }
 
 /** Captures the state before a drag; the release commits it only if something changed. */
@@ -350,6 +358,7 @@ function applySnapshot(s) {
   renderGuides();
   renderAll();
   requestSeek(state.playhead);
+  saveProjectNow();
 }
 
 function undo() {
@@ -384,6 +393,24 @@ function setStatus(text, isError = false) {
   statusText.textContent = text;
   statusText.classList.toggle('error', isError);
 }
+
+/** Sends one line to the Rust log. Logging must never break the UI. */
+function logFrontend(level, message) {
+  try {
+    invoke('log_frontend', { level, message: String(message) });
+  } catch {
+    /* the log is best-effort */
+  }
+}
+
+window.addEventListener('error', (event) => {
+  logFrontend('error', `${event.message} @ ${event.filename}:${event.lineno}:${event.colno}`);
+});
+
+window.addEventListener('unhandledrejection', (event) => {
+  const reason = event.reason;
+  logFrontend('error', `unhandled rejection: ${reason && reason.message ? reason.message : reason}`);
+});
 
 // ------------------------------------------------------------------ layout
 
@@ -726,6 +753,137 @@ function renderSubtitlePreview() {
   subtitlePreview.style.maxWidth = `${Math.max(20, crop.w * fit.scale * 0.84)}px`;
 }
 
+// ------------------------------------------------------------------ project
+
+/** Version of the sidecar JSON. Bump it when the shape changes in a way old files cannot feed. */
+const PROJECT_VERSION = 1;
+
+/** Everything worth restoring for one video: areas, crops, captions and the chosen audio. */
+function projectData() {
+  if (!state.media) return null;
+  return {
+    version: PROJECT_VERSION,
+    app: 'ClipCrop',
+    savedAt: new Date().toISOString(),
+    source: {
+      path: state.media.path,
+      duration: state.media.duration,
+      width: state.media.displayWidth,
+      height: state.media.displayHeight,
+    },
+    active: state.active,
+    primaryAudio: primaryAudioIndex(),
+    subtitleMode: ui.subtitleMode.value,
+    areas: state.areas.map((area) => ({
+      crop: { ...area.crop },
+      trimIn: area.trimIn,
+      trimOut: area.trimOut,
+      // The paths are enough: the ASS body is read back on load, so the project never carries a
+      // stale copy of the captions.
+      subtitles: area.subtitles
+        ? {
+            srt: area.subtitles.srt,
+            ass: area.subtitles.ass,
+            start: area.subtitles.start,
+            end: area.subtitles.end,
+            language: area.subtitles.language,
+            words: area.subtitles.words,
+          }
+        : null,
+    })),
+  };
+}
+
+/**
+ * Writes the project now.
+ *
+ * Writes are chained: a slow one cannot land after a newer one and resurrect an old state.
+ */
+function saveProjectNow() {
+  if (!state.media || !state.projectReady) return;
+  const data = JSON.stringify(projectData());
+  const source = state.media.path;
+  state.projectWrite = state.projectWrite
+    .then(() => invoke('save_project', { source, data }))
+    .then((path) => {
+      state.projectPath = path;
+      state.projectSaveFailed = false;
+    })
+    .catch((err) => {
+      logFrontend('error', `project save failed for ${source}: ${err}`);
+      if (!state.projectSaveFailed) {
+        state.projectSaveFailed = true;
+        setStatus(`Projeto não salvo ao lado do vídeo: ${err}`, true);
+      }
+    });
+}
+
+/** True when the saved project belongs to this exact video, not to an older encode. */
+function projectMatches(project, media) {
+  if (!project || project.version !== PROJECT_VERSION) return false;
+  const source = project.source || {};
+  if (source.width !== media.displayWidth || source.height !== media.displayHeight) return false;
+  if (Math.abs((source.duration || 0) - media.duration) > 0.5) return false;
+  return Array.isArray(project.areas) && project.areas.length > 0;
+}
+
+/** Rebuilds the areas from a project, re-reading each ASS so the caption preview still works. */
+async function applyProject(project, media) {
+  const frame = { w: media.displayWidth, h: media.displayHeight };
+  const areas = [];
+
+  for (const raw of project.areas) {
+    const crop = clampCrop(raw.crop || defaultCrop(frame), frame);
+    const trimIn = clampTime(Number(raw.trimIn) || 0);
+    const trimOut = Math.max(trimIn + 0.05, clampTime(Number(raw.trimOut) || media.duration));
+    let subtitles = null;
+
+    if (raw.subtitles && raw.subtitles.ass) {
+      try {
+        const assText = await invoke('read_text', { path: raw.subtitles.ass });
+        subtitles = { ...raw.subtitles, assText };
+      } catch (err) {
+        // The caption file may have been moved or deleted; the areas are still worth restoring.
+        logFrontend('warn', `project: caption missing ${raw.subtitles.ass}: ${err}`);
+      }
+    }
+
+    areas.push({ id: areas.length + 1, crop, trimIn, trimOut, subtitles });
+  }
+
+  state.areas = areas;
+  state.active = Math.min(Math.max(Number(project.active) || 0, 0), areas.length - 1);
+  state.nextAreaId = areas.length + 1;
+  state.playhead = state.trimIn;
+
+  if (project.primaryAudio !== null && project.primaryAudio !== undefined) {
+    const wanted = String(project.primaryAudio);
+    if (Array.from(ui.primaryAudio.options).some((option) => option.value === wanted)) {
+      ui.primaryAudio.value = wanted;
+    }
+  }
+  if (project.subtitleMode) ui.subtitleMode.value = project.subtitleMode;
+}
+
+/** Loads the sidecar project for `media`, if it exists and still describes this file. */
+async function restoreProject(media) {
+  try {
+    const text = await invoke('load_project', { source: media.path });
+    if (!text) return false;
+    const project = JSON.parse(text);
+    if (!projectMatches(project, media)) {
+      logFrontend('warn', `project ignored for ${media.path}: version or media mismatch`);
+      return false;
+    }
+    await applyProject(project, media);
+    logFrontend('info', `project restored for ${media.path}: ${state.areas.length} area(s)`);
+    return true;
+  } catch (err) {
+    logFrontend('warn', `project load failed for ${media.path}: ${err}`);
+    return false;
+  }
+}
+
 // ------------------------------------------------------------------ open
 
 async function openPath(path) {
@@ -735,6 +893,8 @@ async function openPath(path) {
   try {
     const media = await invoke('probe', { path });
     state.media = media;
+    state.projectReady = false;
+    state.projectSaveFailed = false;
     // One area to start with, already in the shape short-form video wants.
     state.areas = [{
       id: 1,
@@ -749,13 +909,18 @@ async function openPath(path) {
     state.autoPlay = true;
     resetHistory();
     populateAudio(media);
+    ui.subtitleMode.value = 'none';
+
+    // A project beside the video wins over the default area.
+    const restored = await restoreProject(media);
 
     video.src = tauri.core.convertFileSrc(path);
 
     document.title = `ClipCrop — ${path.split(/[\\/]/).pop()}`;
     showMediaSummary(media);
-    setStatus(`${media.displayWidth}×${media.displayHeight} · ${media.fps.toFixed(3)} fps · ${formatTime(media.duration)} · ${media.videoCodec}`);
+    setStatus(`${media.displayWidth}×${media.displayHeight} · ${media.fps.toFixed(3)} fps · ${formatTime(media.duration)} · ${media.videoCodec}${restored ? ' · projeto restaurado' : ''}`);
     renderAll();
+    state.projectReady = true;
 
     // Start playing as soon as the metadata is there. Silent autoplay would look broken, so a
     // refused gesture leaves it paused with a hint instead of muting.
@@ -1410,6 +1575,7 @@ function activateArea(index, play = true) {
   stopPlayback();
   state.active = index;
   renderAll();
+  saveProjectNow();
   if (play) resumeIfAutoPlay();
 }
 
@@ -1519,44 +1685,60 @@ async function transcribe() {
     setStatus('faster-whisper não encontrado.', true);
     return;
   }
-  if (state.trimOut - state.trimIn <= 0.05) {
-    setStatus('Seleção curta demais para transcrever.', true);
+
+  // Every area gets its own captions; a single one is just the common case.
+  const targets = state.areas
+    .map((area, index) => ({ area, index }))
+    .filter(({ area }) => area.trimOut - area.trimIn > 0.05);
+  if (targets.length === 0) {
+    setStatus('Nenhuma área longa o bastante para transcrever.', true);
     return;
   }
 
   stopPlayback();
   // Captions are laid out for the final output, which every area is fitted to.
   const out = globalOutputSize();
-  const suffix = state.active === 0 ? '' : `_area${state.active + 1}`;
+  const model = state.whisper.model;
+  const failures = [];
   state.busy = true;
   renderAll();
-  setStatus(`Transcrevendo a área ${state.active + 1} com ${state.whisper.model}… isso pode levar um tempo.`);
 
-  try {
-    const result = await invoke('transcribe', {
-      path: state.media.path,
-      start: state.trimIn,
-      end: state.trimOut,
-      outputWidth: out.w,
-      outputHeight: out.h,
-      suffix,
-    });
-    state.subtitles = {
-      ...result,
-      start: state.trimIn,
-      end: state.trimOut,
-    };
-    ui.subtitleMode.value = 'burn';
+  for (const [position, { area, index }] of targets.entries()) {
+    const suffix = index === 0 ? '' : `_area${index + 1}`;
     setStatus(
-      `${result.words} palavras (${result.language}) · legenda em ${result.srt}`,
+      `Transcrevendo área ${index + 1}/${state.areas.length} (${position + 1}/${targets.length}) com ${model}…`,
     );
-  } catch (err) {
-    state.subtitles = null;
-    setStatus(`Transcrição falhou: ${err}`, true);
-  } finally {
-    state.busy = false;
-    renderAll();
-    resumeIfAutoPlay();
+    try {
+      const result = await invoke('transcribe', {
+        path: state.media.path,
+        start: area.trimIn,
+        end: area.trimOut,
+        outputWidth: out.w,
+        outputHeight: out.h,
+        suffix,
+      });
+      area.subtitles = { ...result, start: area.trimIn, end: area.trimOut };
+    } catch (err) {
+      // Keep any previous captions: a failed retry must not destroy working ones.
+      failures.push(`área ${index + 1}: ${err}`);
+      logFrontend('error', `transcribe area ${index + 1} failed: ${err}`);
+    }
+  }
+
+  ui.subtitleMode.value = 'burn';
+  state.busy = false;
+  renderAll();
+  saveProjectNow();
+  resumeIfAutoPlay();
+
+  if (failures.length === 0) {
+    const words = state.areas.reduce(
+      (sum, area) => sum + (area.subtitles ? area.subtitles.words : 0),
+      0,
+    );
+    setStatus(`${targets.length} área(s) transcrita(s) · ${words} palavras · legenda queimada.`);
+  } else {
+    setStatus(`Transcrição falhou em ${failures.join(' · ')}`, true);
   }
 }
 
@@ -1600,14 +1782,23 @@ async function save(format = 'mp4') {
       setStatus('Legenda embutida só funciona com uma área. Use queimada.', true);
       return;
     }
-    const missing = ordered.find((area) => !area.subtitles);
-    if (missing) {
-      setStatus('Legenda escolhida mas há área sem transcrição. Clique em Transcrever.', true);
+    const missing = state.areas
+      .map((area, index) => ({ area, index }))
+      .filter(({ area }) => !area.subtitles)
+      .map(({ index }) => index + 1);
+    if (missing.length) {
+      setStatus(`Sem transcrição nas áreas ${missing.join(', ')}. Clique em Transcrever.`, true);
       return;
     }
-    const stale = ordered.find((area) => Math.abs(area.subtitles.start - area.trimIn) > 0.05);
-    if (stale) {
-      setStatus('A legenda de uma área foi feita para outro início. Transcreva de novo.', true);
+    const stale = state.areas
+      .map((area, index) => ({ area, index }))
+      .filter(({ area }) => Math.abs(area.subtitles.start - area.trimIn) > 0.05)
+      .map(({ index }) => index + 1);
+    if (stale.length) {
+      setStatus(
+        `A legenda das áreas ${stale.join(', ')} foi feita para outro início. Transcreva de novo.`,
+        true,
+      );
       return;
     }
   }
@@ -1681,12 +1872,27 @@ async function wire() {
     ui.settingsOverlay.hidden = !ui.settingsOverlay.hidden;
   });
   ui.settingsClose.addEventListener('click', closeSettings);
+  ui.openLog.addEventListener('click', async () => {
+    try {
+      await invoke('open_log');
+      setStatus('Log aberto no Explorador.');
+    } catch (err) {
+      setStatus(`Log: ${err}`, true);
+    }
+  });
   ui.settingsOverlay.addEventListener('pointerdown', (event) => {
     if (event.target === ui.settingsOverlay) closeSettings();
   });
   ui.shell.addEventListener('change', () => setShell(ui.shell.checked));
-  ui.subtitleMode.addEventListener('change', () => { renderFields(); renderSubtitlePreview(); });
-  ui.primaryAudio.addEventListener('change', switchPreviewAudio);
+  ui.subtitleMode.addEventListener('change', () => {
+    renderFields();
+    renderSubtitlePreview();
+    saveProjectNow();
+  });
+  ui.primaryAudio.addEventListener('change', async () => {
+    await switchPreviewAudio();
+    saveProjectNow();
+  });
 
   cropbox.addEventListener('pointerdown', onCropPointerDown);
   cropbox.addEventListener('pointermove', onCropPointerMove);
@@ -2555,19 +2761,44 @@ async function runSelfTest(clip) {
     // Transcription, when faster-whisper is configured on this machine.
     if (state.whisper && state.whisper.available) {
       try {
-        const t = await invoke('transcribe', {
-          path: clip,
-          start: 0,
-          end: Math.min(3, media.duration),
-          outputWidth: media.displayWidth,
-          outputHeight: media.displayHeight,
-          suffix: '',
-        });
-        await check('transcribe', typeof t.srt === 'string' && t.srt.endsWith('.srt'),
-          `${t.words} words, language ${t.language}, ${t.ass.endsWith('.ass') ? 'ass ok' : 'no ass'}`);
+        // Two areas, with the second one active: Transcrever must caption both.
+        state.areas = [
+          {
+            id: 1,
+            crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+            trimIn: 0,
+            trimOut: Math.min(2, media.duration / 2),
+            subtitles: null,
+          },
+          {
+            id: 2,
+            crop: {
+              x: Math.max(0, media.displayWidth - 540),
+              y: 0,
+              w: 540,
+              h: Math.min(960, media.displayHeight),
+            },
+            trimIn: Math.min(3, media.duration - 2),
+            trimOut: Math.min(5, media.duration),
+            subtitles: null,
+          },
+        ];
+        state.active = 1;
+        renderAll();
+        stopPlayback();
+        await transcribe();
+        stopPlayback();
+        await check('transcribe captions every area',
+          state.areas.every((area) => area.subtitles && area.subtitles.words > 0),
+          state.areas
+            .map((area, i) => `area${i + 1}=${area.subtitles ? `${area.subtitles.words}w` : 'none'}`)
+            .join(' '));
+        await check('each area gets its own subtitle file',
+          state.areas[0].subtitles.srt !== state.areas[1].subtitles.srt,
+          `${state.areas[0].subtitles.srt} vs ${state.areas[1].subtitles.srt}`);
 
         // The preview must draw the caption where the export will burn it.
-        state.areas[0].subtitles = { ...t, start: 0, end: Math.min(3, media.duration) };
+        state.active = 0;
         ui.subtitleMode.value = 'burn';
         state.playhead = 0.5;
         renderAll();
@@ -2581,20 +2812,11 @@ async function runSelfTest(clip) {
           subtitlePreview.hidden === true, `hidden=${subtitlePreview.hidden}`);
         ui.subtitleMode.value = 'burn';
 
-        // The real Save path: two areas with burned captions joined into one file.
-        const captions = state.areas[0].subtitles;
-        state.areas = [
-          { id: 1, crop: { x: 0, y: 0, w: 540, h: 960 }, trimIn: 0, trimOut: 0.6, subtitles: captions },
-          {
-            id: 2,
-            crop: { x: 540, y: 0, w: 540, h: 960 },
-            trimIn: 0.8,
-            trimOut: 1.4,
-            subtitles: { ...captions, start: 0.8, end: 1.4 },
-          },
-        ];
-        state.active = 0;
-        renderAll();
+        // The real Save path: both areas with burned captions joined into one file.
+        const expectedTotal = state.areas.reduce(
+          (sum, area) => sum + (area.trimOut - area.trimIn),
+          0,
+        );
         await save('mp4');
         const saved = await waitDone();
         await check('save() joins the areas with captions', !!(saved && saved.ok),
@@ -2602,8 +2824,45 @@ async function runSelfTest(clip) {
         if (saved && saved.ok) {
           const info = await invoke('probe', { path: saved.path });
           await check('save() duration is the sum',
-            Math.abs(info.duration - 1.2) < 0.3, `${info.duration.toFixed(3)}s`);
+            Math.abs(info.duration - expectedTotal) < 0.4,
+            `${info.duration.toFixed(3)}s expected ${expectedTotal.toFixed(3)}s`);
         }
+        stopPlayback();
+
+        // Project persistence: the sidecar must bring back areas, crops and captions.
+        state.projectReady = true;
+        saveProjectNow();
+        await state.projectWrite;
+        const projectPath = state.projectPath;
+        await check('project file is written beside the video',
+          !!projectPath && projectPath === `${clip}.clipcrop.json`, projectPath);
+
+        const before = state.areas.map((area) => ({
+          crop: { ...area.crop },
+          trimIn: area.trimIn,
+          trimOut: area.trimOut,
+        }));
+        state.areas = [{
+          id: 1,
+          crop: defaultCrop({ w: media.displayWidth, h: media.displayHeight }),
+          trimIn: 0,
+          trimOut: media.duration,
+          subtitles: null,
+        }];
+        state.active = 0;
+        ui.subtitleMode.value = 'none';
+        const restored = await restoreProject(media);
+        await check('project restores areas, crops and captions',
+          restored
+            && state.areas.length === before.length
+            && state.areas[0].crop.w === before[0].crop.w
+            && state.areas[1].crop.w === before[1].crop.w
+            && Math.abs(state.areas[1].trimIn - before[1].trimIn) < 0.01
+            && state.areas.every((area) => area.subtitles && area.subtitles.assText.length > 0),
+          `restored=${restored} areas=${state.areas.length} `
+            + `crop2=${state.areas[1] && state.areas[1].crop.w} `
+            + `subs=${state.areas.map((area) => (area.subtitles ? 'y' : 'n')).join('')}`);
+        await invoke('delete_project', { source: clip });
       } catch (err) {
         await check('transcribe', false, String(err));
       }

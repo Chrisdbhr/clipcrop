@@ -10,7 +10,7 @@ use clipcrop_core::crop_math::{self as cm, RectI, SizeI};
 use clipcrop_core::export_job::{self, ExportRequest, OutputFormat, SubtitleMode};
 use clipcrop_core::ffmpeg::{self, Tools};
 use clipcrop_core::ffprobe::{self, AudioStream, MediaInfo};
-use clipcrop_core::{job, logging, preview, shell, whisper};
+use clipcrop_core::{job, logging, preview, project, shell, whisper};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
@@ -236,18 +236,28 @@ pub fn transcribe(
         .map_err(|e| e.to_string())?;
     if !output.status.success() {
         let _ = std::fs::remove_dir_all(&dir);
-        return Err(format!(
-            "extração do áudio falhou: {}",
-            String::from_utf8_lossy(&output.stderr).lines().last().unwrap_or("")
-        ));
+        let detail = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_string();
+        log::error!("transcribe: audio extraction failed for {path}: {detail}");
+        return Err(format!("extração do áudio falhou: {detail}"));
     }
 
     log::info!("transcribing {path} [{start:.3}, {end:.3}] with {}", setup.model);
     let transcript = whisper::transcribe(&setup, &wav, false);
     let _ = std::fs::remove_dir_all(&dir);
-    let transcript = transcript?;
+    let transcript = match transcript {
+        Ok(transcript) => transcript,
+        Err(err) => {
+            log::error!("transcribe: whisper failed for {path} [{start:.3}, {end:.3}]: {err}");
+            return Err(err);
+        }
+    };
 
     if transcript.is_empty() {
+        log::warn!("transcribe: no speech in {path} [{start:.3}, {end:.3}]");
         return Err("nenhuma fala detectada no trecho".into());
     }
 
@@ -335,6 +345,71 @@ pub fn preview_audio(
         remuxed: true,
         detail: String::new(),
     })
+}
+
+/// Writes the sidecar project (`<video>.clipcrop.json`) atomically.
+#[tauri::command]
+pub fn save_project(source: String, data: String) -> Result<String, String> {
+    let path = project::save(std::path::Path::new(&source), &data)?;
+    log::info!("project saved -> {} ({} bytes)", path.display(), data.len());
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Reads the sidecar project, or `None` when the video has never been edited.
+#[tauri::command]
+pub fn load_project(source: String) -> Result<Option<String>, String> {
+    let path = project::path_for(std::path::Path::new(&source));
+    let text = project::load(std::path::Path::new(&source))?;
+    match &text {
+        Some(text) => log::info!("project loaded <- {} ({} bytes)", path.display(), text.len()),
+        None => log::info!("project missing: {}", path.display()),
+    }
+    Ok(text)
+}
+
+/// Reads a small UTF-8 text file (the ASS behind a restored caption).
+#[tauri::command]
+pub fn read_text(path: String) -> Result<String, String> {
+    std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Removes the sidecar project, so the next open starts from the default area.
+#[tauri::command]
+pub fn delete_project(source: String) -> Result<(), String> {
+    let path = project::path_for(std::path::Path::new(&source));
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            log::info!("project deleted: {}", path.display());
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("could not delete {}: {err}", path.display())),
+    }
+}
+
+/// Opens Explorer with the log file selected, so a bug report can attach it.
+#[tauri::command]
+pub fn open_log(state: State<'_, AppState>) -> Result<(), String> {
+    if state.log_path.is_empty() {
+        return Err("o log não foi iniciado".into());
+    }
+    log::info!("opening log {}", state.log_path);
+    // Explorer is long-lived and must not join the kill-on-close job.
+    std::process::Command::new("explorer")
+        .arg(format!("/select,{}", state.log_path))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("não foi possível abrir o Explorador: {e}"))
+}
+
+/// One line from the webview, so a frontend failure reaches the same log as ffmpeg.
+#[tauri::command]
+pub fn log_frontend(level: String, message: String) {
+    match level.as_str() {
+        "error" => log::error!("frontend: {message}"),
+        "warn" => log::warn!("frontend: {message}"),
+        _ => log::info!("frontend: {message}"),
+    }
 }
 
 /// Payload the frontend sends to start an export.

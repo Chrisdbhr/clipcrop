@@ -45,6 +45,16 @@ The hint line at the bottom follows the pointer: crop shortcuts over the picture
 
 The **⚙** button opens the settings: the Windows context-menu entry (“Editar com ClipCrop”), plus the version, the encoder and the log path.
 
+## Project
+
+Every edit is saved automatically to `<video file name>.clipcrop.json` beside the video: areas, crops, time ranges, the chosen audio track, the subtitle mode and the caption paths. Opening the same video restores all of it, including the burned-caption preview.
+
+The file sits next to the source on purpose — it survives reinstalls and travels with the video. A project is only applied when its recorded duration and dimensions still match the file, so re-encoding or replacing the video starts clean instead of loading stale areas. If a caption file was deleted, the areas still come back and the missing caption is logged.
+
+## Logs
+
+Everything the app does — ffmpeg argv, export result, each transcription, project writes, frontend errors — goes to `%TEMP%\clipcrop-rs.log`. The **⚙** dialog has an **Abrir log** button that opens Explorer with the file selected, ready to attach to a bug report.
+
 ## Output
 
 The MP4 uses H.264 High profile in yuv420p with faststart. Every audio track is kept: the probe lists them all and each one is mapped, re-encoded to AAC-LC when the source codec is not safe inside MP4 (AC3, DTS, Opus, Vorbis). Language tags survive. A three track file comes out with three tracks.
@@ -70,7 +80,7 @@ The release body is built from the commits themselves, grouped into Features, Fi
 
 ## Subtitles
 
-The **Transcrever** button lights up when the app finds faster-whisper. It transcribes the **active area** and writes `<name>_clip.srt` and `<name>_clip.ass` beside the source (`_area2`, `_area3` for the others). Each area keeps its own captions, and a multi-area export burns each one into its own segment.
+The **Transcrever** button lights up when the app finds faster-whisper. It transcribes **every area** in one go, writing `<name>_clip.srt` and `<name>_clip.ass` beside the source (`_area2`, `_area3` for the others). Each area keeps its own captions, and a multi-area export burns each one into its own segment. If one area fails (silence, for example), the others still keep their captions and the status line names the failure.
 
 If the start of an area moves after transcribing, every caption would shift, so the Legenda selector shows a **desatualizada** badge and Save refuses until you transcribe again. Moving only the end is harmless and allowed.
 

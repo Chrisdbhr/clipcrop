@@ -11,6 +11,7 @@ pub mod icon;
 pub mod job;
 pub mod logging;
 pub mod preview;
+pub mod project;
 pub mod shell;
 pub mod whisper;
 

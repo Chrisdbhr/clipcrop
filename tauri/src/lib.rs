@@ -38,6 +38,12 @@ pub fn run(uitest: bool, startup: Option<String>) -> Result<(), String> {
             commands::whisper_status,
             commands::transcribe,
             commands::preview_audio,
+            commands::save_project,
+            commands::load_project,
+            commands::read_text,
+            commands::delete_project,
+            commands::open_log,
+            commands::log_frontend,
             commands::report,
             commands::uitest_done,
         ])
