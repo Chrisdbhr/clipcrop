@@ -324,15 +324,16 @@ pub struct CaptionLayout {
 
 /// Caption geometry for an output size.
 ///
-/// Vertical video follows the TikTok safe zone: text stays inside the central band, with the block
-/// centre at 62% of the height, which clears the 130 px top bar and the 484 px bottom UI on a
-/// 1080x1920 frame. Horizontal video uses a conventional lower third.
+/// Vertical **and square** video follow the short-form style: at most three words per caption,
+/// with the block a little below the centre (58% of the height). That clears the top bar and the
+/// bottom UI on a 1080x1920 frame, and keeps square posts readable without sinking into the
+/// bottom of the picture. Horizontal video keeps a conventional lower third.
 pub fn caption_layout(size: SizeI) -> CaptionLayout {
-    let vertical = size.h > size.w;
+    let vertical = size.h >= size.w;
     if vertical {
         CaptionLayout {
             font_size: ((size.h as f64 * 0.040).round() as i32).max(24),
-            centre_y: (size.h as f64 * 0.62).round() as i32,
+            centre_y: (size.h as f64 * 0.58).round() as i32,
             margin_x: (size.w as f64 * 0.08).round() as i32,
             vertical,
         }
@@ -501,15 +502,24 @@ mod tests {
     }
 
     #[test]
-    fn vertical_captions_sit_in_the_tiktok_safe_band() {
+    fn vertical_captions_sit_just_below_the_centre() {
         let layout = caption_layout(SizeI::new(1080, 1920));
         assert!(layout.vertical);
-        // 62% of 1920 = 1190, above the 484 px bottom dead zone (which starts at 1436).
-        assert_eq!(layout.centre_y, 1190);
+        // 58% of 1920 = 1114, a little below the centre and above the 484 px bottom dead zone.
+        assert_eq!(layout.centre_y, 1114);
         assert!(layout.centre_y < 1920 - 484, "must clear the bottom UI");
         assert!(layout.centre_y > 130, "must clear the top bar");
         assert_eq!(layout.margin_x, 86);
         assert_eq!(layout.font_size, 77);
+    }
+
+    #[test]
+    fn square_video_uses_the_same_short_form_layout() {
+        let layout = caption_layout(SizeI::new(1080, 1080));
+        assert!(layout.vertical, "a square frame is not horizontal");
+        assert_eq!(layout.centre_y, 626);
+        assert_eq!(layout.margin_x, 86);
+        assert_eq!(layout.font_size, 43);
     }
 
     #[test]
@@ -525,9 +535,16 @@ mod tests {
         let ass = build_ass(&transcript(), SizeI::new(1080, 1920));
         assert!(ass.contains("PlayResX: 1080"));
         assert!(ass.contains("PlayResY: 1920"));
-        assert!(ass.contains("{\\pos(540,1190)}olá pessoal hoje"));
-        assert!(ass.contains("{\\pos(540,1190)}vamos ver"));
-        assert!(ass.contains("{\\pos(540,1190)}isso funciona"));
+        assert!(ass.contains("{\\pos(540,1114)}olá pessoal hoje"));
+        assert!(ass.contains("{\\pos(540,1114)}vamos ver"));
+        assert!(ass.contains("{\\pos(540,1114)}isso funciona"));
+        assert!(!ass.contains("olá pessoal hoje vamos"), "must not exceed 3 words");
+    }
+
+    #[test]
+    fn square_ass_also_caps_at_three_words() {
+        let ass = build_ass(&transcript(), SizeI::new(1080, 1080));
+        assert!(ass.contains("{\\pos(540,626)}olá pessoal hoje"));
         assert!(!ass.contains("olá pessoal hoje vamos"), "must not exceed 3 words");
     }
 

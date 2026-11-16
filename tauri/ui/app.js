@@ -49,6 +49,8 @@ const state = {
   projectPath: '',
   projectWrite: Promise.resolve(),
   projectSaveFailed: false,
+  // Timer that asks ffmpeg for a still while a slow video is still opening.
+  posterTimer: 0,
   drag: null,           // { kind, handle, startCrop, originX, originY, startTrim }
   guide: null,          // { rect, handle, centre, active } while resizing the crop
   lastCropPointer: null, // last pointer position during a crop drag, for modifier changes
@@ -714,12 +716,20 @@ function parseAss(text) {
   return result;
 }
 
-/** Draws the caption the export will burn, at the playhead, inside the active crop. */
+/** Draws the caption the export will burn at the playhead, in the area that contains it. */
 function renderSubtitlePreview() {
-  const subtitles = state.subtitles;
   const mode = ui.subtitleMode.value;
+  if (!state.media || mode !== 'burn') {
+    subtitlePreview.hidden = true;
+    return;
+  }
 
-  if (!state.media || !subtitles || mode !== 'burn' || !subtitles.assText) {
+  // Follow the playhead, not the active area: while playing, the caption must switch by itself as
+  // the cursor crosses from one area into the next. `areaAt` prefers the active area on overlap.
+  const index = areaAt(state.playhead);
+  const target = index >= 0 ? state.areas[index] : null;
+  const subtitles = target && target.subtitles;
+  if (!subtitles || !subtitles.assText) {
     subtitlePreview.hidden = true;
     return;
   }
@@ -740,7 +750,7 @@ function renderSubtitlePreview() {
 
   // The ASS coordinates are in output pixels; map them through the crop, then through the stage.
   const fit = fittedRect();
-  const crop = state.crop;
+  const crop = target.crop;
   const left = fit.x + (crop.x + (chunk.x / parsed.playResX) * crop.w) * fit.scale;
   const top = fit.y + (crop.y + (chunk.y / parsed.playResY) * crop.h) * fit.scale;
   const fontSize = (parsed.fontSize / parsed.playResY) * crop.h * fit.scale;
@@ -890,8 +900,48 @@ async function openPath(path) {
   if (!path) return;
   stopPlayback();
   setStatus('Lendo o vídeo…');
+  const started = performance.now();
+  const mark = (label) => logFrontend('info', `open: ${label} ${Math.round(performance.now() - started)}ms`);
+
+  // MKV/AVI/TS cannot be streamed by WebView2: remux to a cached faststart MP4 first. MP4/MOV/WebM
+  // come back untouched, so this costs one command round-trip.
+  let previewPath = path;
+  const ext = path.split('.').pop().toLowerCase();
+  if (['mkv', 'avi', 'ts'].includes(ext)) setStatus('Preparando prévia…');
+  try {
+    const prepared = await invoke('prepare_preview', { path });
+    previewPath = prepared.path;
+    if (prepared.remuxed) mark('preview remux');
+    if (prepared.detail) logFrontend('warn', `preview remux: ${prepared.detail}`);
+  } catch (err) {
+    logFrontend('warn', `prepare_preview failed: ${err}`);
+  }
+
+  // Start the fetch before ffprobe: the webview reads the header while Rust reads the metadata, so
+  // the first frame does not wait for the probe. On a large file this is the difference between a
+  // blank stage and a picture.
+  video.src = tauri.core.convertFileSrc(previewPath);
+  mark('src set');
+
+  // If the first frame takes a while, ffmpeg grabs a still so the stage is not blank.
+  clearTimeout(state.posterTimer);
+  video.poster = '';
+  state.posterTimer = setTimeout(async () => {
+    if (video.readyState >= 2) return;
+    try {
+      const still = await invoke('poster', { path, seconds: 0 });
+      if (video.readyState < 2) {
+        video.poster = tauri.core.convertFileSrc(still);
+        mark('poster');
+      }
+    } catch (err) {
+      logFrontend('warn', `poster failed: ${err}`);
+    }
+  }, 700);
+
   try {
     const media = await invoke('probe', { path });
+    mark('probe done');
     state.media = media;
     state.projectReady = false;
     state.projectSaveFailed = false;
@@ -913,8 +963,7 @@ async function openPath(path) {
 
     // A project beside the video wins over the default area.
     const restored = await restoreProject(media);
-
-    video.src = tauri.core.convertFileSrc(path);
+    mark('project');
 
     document.title = `ClipCrop — ${path.split(/[\\/]/).pop()}`;
     showMediaSummary(media);
@@ -925,9 +974,24 @@ async function openPath(path) {
     // Start playing as soon as the metadata is there. Silent autoplay would look broken, so a
     // refused gesture leaves it paused with a hint instead of muting.
     await waitForMetadata();
+    mark('metadata');
+    if (video.readyState >= 2) {
+      clearTimeout(state.posterTimer);
+      video.poster = '';
+      mark('first frame');
+    } else {
+      video.addEventListener('loadeddata', () => {
+        clearTimeout(state.posterTimer);
+        video.poster = '';
+        mark('first frame');
+      }, { once: true });
+    }
     await startPlayback(state.trimIn, false);
   } catch (err) {
+    video.removeAttribute('src');
+    video.load();
     setStatus(`Não foi possível abrir: ${err}`, true);
+    logFrontend('error', `open failed for ${path}: ${err}`);
     console.error(err);
   }
 }
@@ -1114,6 +1178,8 @@ async function startPlayback(from, mutedFallback = true) {
   try {
     await video.play();
   } catch (err) {
+    // A newer start/stop owns the state now: an old play() rejection must not clobber it.
+    if (token !== state.playToken) return;
     if (err && err.name === 'NotAllowedError' && mutedFallback) {
       video.muted = true;
       updateVolumeUi();
@@ -1134,6 +1200,7 @@ async function startPlayback(from, mutedFallback = true) {
     } else {
       state.playing = false;
       renderAll();
+      logFrontend('error', `playback failed at ${start.toFixed(3)}s: ${err && err.name}: ${err}`);
       setStatus(`Não foi possível tocar: ${err}`, true);
       return;
     }
@@ -1171,6 +1238,8 @@ function resumeIfAutoPlay() {
 }
 
 function stopPlayback() {
+  // Invalidate any pending play() and the current rAF loop.
+  state.playToken += 1;
   if (!state.playing) return;
   state.playing = false;
   video.pause();
@@ -1885,6 +1954,9 @@ async function wire() {
   });
   ui.shell.addEventListener('change', () => setShell(ui.shell.checked));
   ui.subtitleMode.addEventListener('change', () => {
+    // Use the live cursor position: the mode can change while the video is playing, and the
+    // caption must appear where the playhead is now, not where it was when the menu was opened.
+    if (state.playing) state.playhead = video.currentTime;
     renderFields();
     renderSubtitlePreview();
     saveProjectNow();
@@ -2219,7 +2291,9 @@ async function runSelfTest(clip) {
     state.playhead = 0;
     populateAudio(media);
     showMediaSummary(media);
-    video.src = tauri.core.convertFileSrc(clip);
+    // Use the same preview path the real open uses (MKV/AVI/TS get a cached MP4 remux).
+    const prepared = await invoke('prepare_preview', { path: clip });
+    video.src = tauri.core.convertFileSrc(prepared.path);
     renderAll();
 
     await new Promise((resolve, reject) => {
@@ -2239,6 +2313,11 @@ async function runSelfTest(clip) {
         && ui.mediaLabel.textContent.includes(`${media.displayWidth}×${media.displayHeight}`),
       `area="${ui.areaLabel.textContent}" length="${ui.duration.textContent}" `
         + `out="${ui.output.textContent}" media="${ui.mediaLabel.textContent}"`);
+
+    // The poster is the still shown while a slow video is still opening.
+    const still = await invoke('poster', { path: clip, seconds: 0 });
+    await check('poster frame is written for slow opens',
+      typeof still === 'string' && still.endsWith('.png'), still);
 
     // The preview command must answer even when there is nothing to remux.
     const preview = await invoke('preview_audio', {
@@ -2805,6 +2884,16 @@ async function runSelfTest(clip) {
         await check('caption preview is visible while burning',
           subtitlePreview.hidden === false && subtitlePreview.textContent.length > 0,
           `hidden=${subtitlePreview.hidden} text="${subtitlePreview.textContent}"`);
+
+        // The preview follows the playhead, not the active area.
+        state.active = 0;
+        state.playhead = state.areas[1].trimIn + 0.5;
+        renderAll();
+        await check('caption preview follows the playhead into another area',
+          subtitlePreview.hidden === false && subtitlePreview.textContent.length > 0,
+          `hidden=${subtitlePreview.hidden} text="${subtitlePreview.textContent}"`);
+        state.playhead = 0.5;
+        renderAll();
 
         ui.subtitleMode.value = 'none';
         renderAll();

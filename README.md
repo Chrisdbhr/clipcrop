@@ -45,6 +45,12 @@ The hint line at the bottom follows the pointer: crop shortcuts over the picture
 
 The **⚙** button opens the settings: the Windows context-menu entry (“Editar com ClipCrop”), plus the version, the encoder and the log path.
 
+## Opening
+
+The stage starts loading the file before ffprobe finishes, so the first frame does not wait for the metadata. If the first frame takes more than 0.7 s, ffmpeg grabs a still and shows it while the video opens.
+
+MKV, AVI and TS are remuxed once to a cached faststart MP4 in `%TEMP%\clipcrop-preview` — WebView2 cannot stream those containers reliably. MP4, MOV and WebM play directly: the asset protocol answers range requests, so a 286 MB file reached its first frame in about 120 ms on the test machine. The log records `open: src set / probe / metadata / first frame` for every open.
+
 ## Project
 
 Every edit is saved automatically to `<video file name>.clipcrop.json` beside the video: areas, crops, time ranges, the chosen audio track, the subtitle mode and the caption paths. Opening the same video restores all of it, including the burned-caption preview.
@@ -92,7 +98,9 @@ Lookup order: `whisper.json` next to the executable (or in `%APPDATA%\ClipCrop`)
 
 The **Legenda** selector decides how the text reaches the video: `embutida` adds a soft `mov_text` track you can turn off in the player, `queimada` draws it into the picture. Embedded tracks need a single area; burned captions work with any number.
 
-Burned captions follow the TikTok safe zone on vertical video. The block sits at 62% of the height, which clears the 130 px top bar and the 484 px bottom UI of a 1080x1920 frame, with 8% side margins and at most 3 words per caption. Horizontal video gets a normal lower third instead.
+Burned captions use the short-form layout on vertical **and square** video: the block sits a little below the centre (58% of the height), with 8% side margins and at most 3 words per caption. That clears the top bar and the bottom UI of a 1080x1920 frame, and keeps a square post out of the bottom edge. Horizontal video gets a normal lower third with longer lines.
+
+The preview follows the playhead, not the active area: while playing, the caption switches by itself as the cursor crosses from one area into the next, and changing the Legenda selector uses the cursor position at that moment.
 
 ## Requirements
 

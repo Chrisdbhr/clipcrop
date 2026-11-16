@@ -322,6 +322,7 @@ pub fn preview_audio(
 
     let dir = std::env::temp_dir().join("clipcrop-preview");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    clean_old_previews(&dir);
     // A fresh name every time: WebView2 keeps the previous file open, so overwriting it would fail
     // on Windows. The old files stay in %TEMP% and are cleaned by the system.
     let stamp = std::time::SystemTime::now()
@@ -410,6 +411,169 @@ pub fn log_frontend(level: String, message: String) {
         "warn" => log::warn!("frontend: {message}"),
         _ => log::info!("frontend: {message}"),
     }
+}
+
+/// What the stage should play while a slow source is still opening.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewSource {
+    /// File the webview must load: the original, or a cached faststart remux.
+    pub path: String,
+    pub remuxed: bool,
+    pub detail: String,
+}
+
+/// Deletes preview files older than a week, so the temp folder cannot grow forever.
+fn clean_old_previews(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Some(cutoff) = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(7 * 24 * 3600))
+    else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .is_some_and(|m| m < cutoff);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Container extensions WebView2 cannot stream directly.
+const REMUX_EXTENSIONS: [&str; 3] = ["mkv", "avi", "ts"];
+
+/// Remuxes a container the webview cannot read (MKV/AVI/TS) into a cached faststart MP4.
+///
+/// MP4/MOV/WebM are returned untouched: the asset protocol answers range requests, so the browser
+/// reads the header it needs without copying the whole file.
+#[tauri::command]
+pub fn prepare_preview(state: State<'_, AppState>, path: String) -> Result<PreviewSource, String> {
+    let ext = std::path::Path::new(&path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !REMUX_EXTENSIONS.contains(&ext.as_str()) {
+        return Ok(PreviewSource {
+            path,
+            remuxed: false,
+            detail: String::new(),
+        });
+    }
+
+    let tools = state.tools()?;
+    let dir = std::env::temp_dir().join("clipcrop-preview");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    clean_old_previews(&dir);
+    let out = dir.join(format!("source-{}.mp4", cache_key(&path)));
+    if out.exists() {
+        log::info!("preview cache hit: {}", out.display());
+        return Ok(PreviewSource {
+            path: out.to_string_lossy().into_owned(),
+            remuxed: true,
+            detail: String::new(),
+        });
+    }
+
+    let part = out.with_file_name(format!(
+        "{}.part",
+        out.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ));
+    let args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-v".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-i".into(),
+        path.clone(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "0:a?".into(),
+        "-c".into(),
+        "copy".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        // The part file has no .mp4 extension, so name the muxer explicitly.
+        "-f".into(),
+        "mp4".into(),
+        part.to_string_lossy().into_owned(),
+    ];
+
+    let mut cmd = std::process::Command::new(&tools.ffmpeg);
+    cmd.args(&args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let output = job::spawn(&mut cmd)
+        .map_err(|e| format!("could not run ffmpeg: {e}"))?
+        .wait_with_output()
+        .map_err(|e| e.to_string())?;
+
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_string();
+        let _ = std::fs::remove_file(&part);
+        log::warn!("preview remux failed for {path}: {detail}");
+        return Ok(PreviewSource {
+            path,
+            remuxed: false,
+            detail,
+        });
+    }
+
+    std::fs::rename(&part, &out).map_err(|e| e.to_string())?;
+    log::info!("preview remux -> {}", out.display());
+    Ok(PreviewSource {
+        path: out.to_string_lossy().into_owned(),
+        remuxed: true,
+        detail: String::new(),
+    })
+}
+
+/// Cache key from path, size and mtime: a re-encoded file gets a new key instead of a stale remux.
+fn cache_key(path: &str) -> String {
+    let meta = std::fs::metadata(path).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in format!("{path}|{size}|{mtime}").bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Writes a poster frame (720p PNG) so the stage shows a picture while a slow video opens.
+#[tauri::command]
+pub fn poster(state: State<'_, AppState>, path: String, seconds: f64) -> Result<String, String> {
+    let tools = state.tools()?;
+    let png = ffmpeg::grab_frame(&tools.ffmpeg, &path, seconds)?;
+    let dir = std::env::temp_dir().join("clipcrop-preview");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    clean_old_previews(&dir);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out = dir.join(format!("poster-{}-{stamp}.png", std::process::id()));
+    std::fs::write(&out, png).map_err(|e| e.to_string())?;
+    log::info!("poster -> {}", out.display());
+    Ok(out.to_string_lossy().into_owned())
 }
 
 /// Payload the frontend sends to start an export.
