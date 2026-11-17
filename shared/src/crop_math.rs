@@ -242,6 +242,25 @@ pub fn move_rect(start: RectI, frame: SizeI, dx: i32, dy: i32) -> RectI {
     )
 }
 
+/// Longest side the export ever uses. A 4K crop is downscaled to this, keeping the aspect.
+///
+/// Full HD is the ceiling on purpose: a personal clip is posted at 1080p at most, and encoding
+/// 2160x2160 costs four times the time for pixels nobody will see.
+pub const MAX_OUTPUT_SIDE: i32 = 1920;
+
+/// Caps a size to [`MAX_OUTPUT_SIDE`] on its longest side, keeping the aspect and staying even.
+pub fn cap_output(size: SizeI) -> SizeI {
+    let longest = size.w.max(size.h);
+    if longest <= MAX_OUTPUT_SIDE {
+        return size;
+    }
+    let scale = MAX_OUTPUT_SIDE as f64 / longest as f64;
+    SizeI::new(
+        even_down(size.w as f64 * scale).max(2),
+        even_down(size.h as f64 * scale).max(2),
+    )
+}
+
 /// Resolves the requested output size; zero means "same as the crop". Result is always even.
 pub fn output_size(requested_w: i32, requested_h: i32, crop: RectI) -> SizeI {
     let mut w = if requested_w > 0 {
@@ -260,7 +279,7 @@ pub fn output_size(requested_w: i32, requested_h: i32, crop: RectI) -> SizeI {
     if h < 2 {
         h = 2;
     }
-    SizeI::new(w, h)
+    cap_output(SizeI::new(w, h))
 }
 
 /// Fits a size into a box keeping aspect, returning the box-relative rect (letterbox).
@@ -546,6 +565,35 @@ mod tests {
         assert_eq!(
             output_size(1279, 721, RectI::new(0, 0, 1520, 880)),
             SizeI::new(1280, 722)
+        );
+    }
+
+    #[test]
+    fn output_size_caps_the_longest_side_at_full_hd() {
+        // A 2160x2160 crop of a 4K recording comes out at 1920x1920, not 2160x2160.
+        assert_eq!(
+            output_size(0, 0, RectI::new(838, 0, 2160, 2160)),
+            SizeI::new(1920, 1920)
+        );
+        // 16:9 keeps its aspect: 3840x2160 becomes 1920x1080.
+        assert_eq!(
+            output_size(0, 0, RectI::new(0, 0, 3840, 2160)),
+            SizeI::new(1920, 1080)
+        );
+        // A vertical 9:16 crop is bounded by its height.
+        assert_eq!(
+            output_size(0, 0, RectI::new(0, 0, 2160, 3840)),
+            SizeI::new(1080, 1920)
+        );
+        // Nothing small is ever upscaled.
+        assert_eq!(
+            output_size(0, 0, RectI::new(0, 0, 1280, 720)),
+            SizeI::new(1280, 720)
+        );
+        // An explicit request is capped too.
+        assert_eq!(
+            output_size(2560, 1440, RectI::new(0, 0, 3840, 2160)),
+            SizeI::new(1920, 1080)
         );
     }
 

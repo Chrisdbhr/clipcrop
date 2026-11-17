@@ -159,6 +159,14 @@ pub fn escape_filter_path(path: &str) -> String {
 
 /// Returns the video filter chain, or None when neither a crop nor a scale is needed.
 pub fn build_filters(r: &ExportRequest) -> Option<String> {
+    build_filters_for(r, 0.0)
+}
+
+/// Same as [`build_filters`], with the timestamps of an input seeked by `seek` seconds.
+///
+/// The burn filter reads the ASS timeline, so it has to be shifted by the same amount the input
+/// was seeked: otherwise the captions would be a few minutes late on a long recording.
+pub fn build_filters_for(r: &ExportRequest, seek: f64) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
 
     let crop_needed = !is_full_frame(r.crop, r.display_size);
@@ -189,7 +197,15 @@ pub fn build_filters(r: &ExportRequest) -> Option<String> {
     if r.subtitle_mode == SubtitleMode::Burn
         && let Some(path) = r.subtitle_file.as_ref().filter(|p| !p.trim().is_empty())
     {
-        parts.push(format!("subtitles={}", escape_filter_path(path)));
+        let shift = if seek.abs() > 1e-6 {
+            format!(":setpts=PTS+{}/TB", num(seek))
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "subtitles={}{shift}",
+            escape_filter_path(path)
+        ));
     }
 
     if parts.is_empty() {
@@ -278,11 +294,22 @@ pub fn build_args(r: &ExportRequest, destination: &str) -> Vec<String> {
 }
 
 /// Video chain for one segment: trim, crop, fit to the output size, optional burned captions.
-fn segment_chain(r: &ExportRequest, seg: &Segment, index: usize, burn: bool) -> String {
+///
+/// `offset` is the second the input starts at. With several segments the input is the whole file,
+/// so the trim is absolute; a single segment is seeked with `-ss` first and the trim is relative.
+/// Measured on a 5 GB 4K file: `trim` on absolute timestamps makes ffmpeg decode from frame 0 and
+/// drop everything before the cut, which turned a 5 s clip into an 8 minute render.
+fn segment_chain(
+    r: &ExportRequest,
+    seg: &Segment,
+    index: usize,
+    burn: bool,
+    offset: f64,
+) -> String {
     let mut chain = format!(
         "[v{index}s]trim=start={}:end={},setpts=PTS-STARTPTS",
-        num(seg.start_seconds),
-        num(seg.end_seconds)
+        num(seg.start_seconds - offset),
+        num(seg.end_seconds - offset)
     );
 
     let full = is_full_frame(seg.crop, r.display_size);
@@ -332,12 +359,20 @@ fn concat_graph(r: &ExportRequest, format: OutputFormat) -> (String, Vec<String>
     let n = r.segments.len();
     let mut chains: Vec<String> = Vec::new();
 
+    // Every segment is cut with `-ss`, so the trim works in input-relative time.
+    let offset = r
+        .segments
+        .iter()
+        .map(|s| s.start_seconds)
+        .fold(f64::INFINITY, f64::min);
+    let offset = if offset.is_finite() { offset } else { 0.0 };
+
     let video_outs: String = (0..n).map(|i| format!("[v{i}s]")).collect();
     chains.push(format!("[0:v]split={n}{video_outs}"));
 
     let burn = r.subtitle_mode == SubtitleMode::Burn;
     for (index, segment) in r.segments.iter().enumerate() {
-        chains.push(segment_chain(r, segment, index, burn));
+        chains.push(segment_chain(r, segment, index, burn, offset));
     }
 
     let video_ins: String = (0..n).map(|i| format!("[v{i}]")).collect();
@@ -376,8 +411,8 @@ fn concat_graph(r: &ExportRequest, format: OutputFormat) -> (String, Vec<String>
             for (index, segment) in r.segments.iter().enumerate() {
                 chains.push(format!(
                     "[a{track}s{index}]atrim=start={}:end={},asetpts=PTS-STARTPTS[a{track}i{index}]",
-                    num(segment.start_seconds),
-                    num(segment.end_seconds)
+                    num(segment.start_seconds - offset),
+                    num(segment.end_seconds - offset)
                 ));
             }
 
@@ -392,6 +427,17 @@ fn concat_graph(r: &ExportRequest, format: OutputFormat) -> (String, Vec<String>
 
 fn build_concat_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
     let mut args: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-nostdin".into()];
+    // Seek to the first cut instead of decoding the file from the start. Every trim is then
+    // relative to this offset (see `concat_graph`).
+    let offset = r
+        .segments
+        .iter()
+        .map(|s| s.start_seconds)
+        .fold(f64::INFINITY, f64::min);
+    if offset.is_finite() && offset > 0.0 {
+        args.push("-ss".into());
+        args.push(num(offset));
+    }
     args.push("-i".into());
     args.push(r.source.clone());
 
@@ -509,10 +555,14 @@ fn build_gif_args(r: &ExportRequest, destination: &str) -> Vec<String> {
 fn build_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
     let mut args: Vec<String> = vec!["-y".into(), "-hide_banner".into(), "-nostdin".into()];
 
+    // One area is seeked before the input, so ffmpeg starts decoding at the cut instead of at the
+    // start of the file. `-to` before `-i` is still an absolute timestamp on this build (measured:
+    // `-ss 2 -to 4` gave 2 s), so the length is expressed with `-t` instead.
+    let seek = r.start_seconds.max(0.0);
     args.push("-ss".into());
-    args.push(num(r.start_seconds));
-    args.push("-to".into());
-    args.push(num(r.end_seconds));
+    args.push(num(seek));
+    args.push("-t".into());
+    args.push(num((r.end_seconds - seek).max(0.0)));
     args.push("-i".into());
     args.push(r.source.clone());
 
@@ -538,7 +588,7 @@ fn build_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
         args.push("1:0".into());
     }
 
-    if let Some(filters) = build_filters(r) {
+    if let Some(filters) = build_filters_for(r, seek) {
         args.push("-vf".into());
         args.push(filters);
     }
@@ -730,12 +780,14 @@ mod tests {
     fn seek_options_lead_the_input() {
         let args = build_args(&request(), "out.mp4");
         let ss = args.iter().position(|a| a == "-ss").unwrap();
-        let to = args.iter().position(|a| a == "-to").unwrap();
+        let t = args.iter().position(|a| a == "-t").unwrap();
         let i = args.iter().position(|a| a == "-i").unwrap();
 
-        assert!(ss < to && to < i);
+        assert!(ss < t && t < i);
         assert_eq!(args[ss + 1], "2");
-        assert_eq!(args[to + 1], "6");
+        // `-t` is the length of the selection: 6 - 2 = 4.
+        assert_eq!(args[t + 1], "4");
+        assert!(!args.contains(&"-to".to_string()), "`-to` before -i is absolute: {args:?}");
     }
 
     #[test]
@@ -1048,12 +1100,15 @@ mod tests {
 
         assert!(line.contains("-filter_complex"), "{line}");
         assert!(!line.contains("-vf"), "concat uses the graph, not -vf");
-        assert!(!line.contains("-ss"), "trimming happens inside the graph");
+        // The input is seeked to the first cut; the trims are relative to that offset.
+        assert!(line.contains("-ss 1 -i"), "{line}");
 
         let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(graph.contains("split=2"), "{graph}");
-        assert!(graph.contains("trim=start=1:end=2.5"), "{graph}");
-        assert!(graph.contains("trim=start=5:end=6"), "{graph}");
+        assert!(graph.contains("trim=start=0:end=1.5"), "{graph}");
+        assert!(graph.contains("trim=start=4:end=5"), "{graph}");
+        assert!(graph.contains("atrim=start=0:end=1.5"), "{graph}");
+        assert!(graph.contains("atrim=start=4:end=5"), "{graph}");
         assert!(graph.contains("crop=608:1080:100:0"), "{graph}");
         assert!(graph.contains("crop=608:1080:900:0"), "{graph}");
         assert!(graph.contains("concat=n=2:v=1:a=0[vcat]"), "{graph}");
@@ -1114,7 +1169,8 @@ mod tests {
         r.segments = vec![Segment::new(2.0, 6.0, RectI::new(0, 0, 1920, 1080))];
         let line = build_args(&r, "out.mp4").join(" ");
         assert!(!line.contains("-filter_complex"), "{line}");
-        assert!(line.contains("-ss 2 -to 6"), "{line}");
+        // `-t` is the length, so 6 - 2 = 4.
+        assert!(line.contains("-ss 2 -t 4"), "{line}");
     }
 
     #[test]

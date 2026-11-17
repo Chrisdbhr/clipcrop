@@ -741,11 +741,17 @@ pub fn start_export(
             })
         };
 
+        let mut last_percent = 0.0f32;
         let run = |request: &ExportRequest| {
             let args = export_job::build_args(request, &part_for_thread.to_string_lossy());
             let app = app.clone();
             let mut on_progress = move |p: ffmpeg::Progress| {
-                let percent = ((p.seconds / selection) * 100.0).clamp(0.0, 100.0) as f32;
+                let mut percent = ((p.seconds / selection) * 100.0).clamp(0.0, 100.0) as f32;
+                // A retried run starts again at zero, so the bar must not jump back to 0%.
+                if percent + 0.5 < last_percent {
+                    percent = last_percent;
+                }
+                last_percent = percent;
                 let _ = app.emit(
                     "export-progress",
                     ProgressEvent {

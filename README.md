@@ -73,6 +73,10 @@ Everything the app does — ffmpeg argv, export result, each transcription, proj
 
 The MP4 uses H.264 High profile in yuv420p with faststart. Every audio track is kept: the probe lists them all and each one is mapped, re-encoded to AAC-LC when the source codec is not safe inside MP4 (AC3, DTS, Opus, Vorbis). Language tags survive. A three track file comes out with three tracks.
 
+The longest side of the output is capped at **1920 px** (`MAX_OUTPUT_SIDE` in `crop_math.rs`): a 2160×2160 crop of a 4K recording comes out at 1920×1920, and a full 4K frame at 1920×1080. The aspect is kept and the size stays even. Smaller crops are never upscaled; the summary chip's tooltip says when the export is smaller than the crop.
+
+The progress bar counts the whole selection, so four short areas read as one job from 0 to 100%. A single area is seeked before the input, and a multi-area export seeks to the first cut and trims relatively inside the graph — without that, ffmpeg decodes a 5 GB 4K file from frame 0 for every cut. Measured on a 3081 s 4K recording: four areas of 22.8 s went from **8 min 1 s** to **2 min 12 s**, and the output dropped from 2160×2160 to 1920×1920.
+
 When the source has more than one track, **Áudio** picks which one comes out first: players and social networks take the first track as the default, so that is the one they will play. The chosen track is also flagged `default` in the container, and the preview remuxes the file on the fly so the same track is what you hear while editing.
 
 There is no "copy audio" switch. Audio is stream-copied whenever every track is already AAC — lossless and instant — and re-encoded to AAC-LC only when the source codec would not play inside MP4.

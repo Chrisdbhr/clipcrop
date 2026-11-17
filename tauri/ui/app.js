@@ -47,6 +47,8 @@ const state = {
   // When set, playback runs freely to this second instead of looping inside the active area.
   // A middle click outside every area uses it, so the click plays where it landed.
   playTo: null,
+  // 'mp4' or 'gif' while an export runs, so the progress line names the right job.
+  exportFormat: 'mp4',
   // Project persistence: the sidecar file is only written once the current video is fully loaded,
   // so opening a clip cannot overwrite its saved areas with the default one.
   projectReady: false,
@@ -143,6 +145,9 @@ const ui = {
 // ------------------------------------------------------------------ geometry (mirrors crop_math)
 
 const evenDown = (v) => (v <= 0 ? 0 : Math.floor(v / 2) * 2);
+
+/** Longest side the export uses; mirrors `MAX_OUTPUT_SIDE` in clipcrop-core::crop_math. */
+const MAX_OUTPUT_SIDE = 1920;
 const evenUp = (v) => (v <= MIN_CROP ? MIN_CROP : Math.ceil(v / 2) * 2);
 
 function clampCrop(r, frame) {
@@ -269,7 +274,16 @@ function moveCrop(start, frame, dx, dy) {
 }
 
 function outputSize(crop) {
-  return { w: Math.max(2, evenDown(crop.w)), h: Math.max(2, evenDown(crop.h)) };
+  const w = Math.max(2, evenDown(crop.w));
+  const h = Math.max(2, evenDown(crop.h));
+  // Same ceiling as the export: a 4K crop is posted at 1080p at most.
+  const longest = Math.max(w, h);
+  if (longest <= MAX_OUTPUT_SIDE) return { w, h };
+  const scale = MAX_OUTPUT_SIDE / longest;
+  return {
+    w: Math.max(2, evenDown(w * scale)),
+    h: Math.max(2, evenDown(h * scale)),
+  };
 }
 
 // ------------------------------------------------------------------ time helpers
@@ -805,6 +819,11 @@ function renderFields() {
   ui.duration.textContent = shortDuration(length);
   ui.duration.className = `chip ${lengthClass(length)}`.trim();
   ui.output.textContent = `${crop.w}×${crop.h}`;
+  // Say when the export is smaller than the crop, so nobody wonders where the pixels went.
+  const out = outputSize(crop);
+  ui.output.title = out.w === evenDown(crop.w) && out.h === evenDown(crop.h)
+    ? 'Tamanho do corte'
+    : `Corte ${crop.w}×${crop.h} · exporta em ${out.w}×${out.h} (máximo ${MAX_OUTPUT_SIDE} px)`;
   ui.subtitleStale.hidden = !subtitlesStale();
 }
 
@@ -2162,6 +2181,7 @@ async function save(format = 'mp4') {
   }
 
   state.busy = true;
+  state.exportFormat = format;
   ui.progressWrap.hidden = false;
   ui.progress.style.width = '0%';
   setStatus(format === 'gif' ? 'Gerando GIF… 0%' : 'Codificando… 0%');
@@ -2460,7 +2480,8 @@ async function wire() {
     const percent = event.payload.percent || 0;
     ui.progress.style.width = `${percent}%`;
     const speed = event.payload.speed > 0 ? ` · ${event.payload.speed.toFixed(2)}x` : '';
-    setStatus(`Codificando… ${percent.toFixed(0)}%${speed}`);
+    const label = state.exportFormat === 'gif' ? 'Gerando GIF' : 'Codificando';
+    setStatus(`${label}… ${percent.toFixed(0)}%${speed}`);
   });
 
   await tauri.event.listen('export-done', (event) => {
@@ -2591,7 +2612,12 @@ async function runSelfTest(clip) {
   await check('time format', formatTime(61.5) === '01:01.500', formatTime(61.5));
   await check('time parse', parseTime('1:02') === 62 && parseTime('2.5') === 2.5);
   await check('full frame', isFullFrame(fullFrame(frame), frame));
-  await check('output size', outputSize({ x: 0, y: 0, w: 1520, h: 880 }).w === 1520);
+  await check('output size', outputSize({ x: 0, y: 0, w: 1520, h: 880 }).w === 1520
+    && outputSize({ x: 0, y: 0, w: 2160, h: 2160 }).w === 1920
+    && outputSize({ x: 0, y: 0, w: 3840, h: 2160 }).h === 1080,
+  `1520->${outputSize({ x: 0, y: 0, w: 1520, h: 880 }).w} `
+    + `2160->${outputSize({ x: 0, y: 0, w: 2160, h: 2160 }).w} `
+    + `4k16:9->${outputSize({ x: 0, y: 0, w: 3840, h: 2160 }).h}`);
 
   if (!clip) {
     await report('no clip given, skipping media checks');
