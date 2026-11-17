@@ -43,6 +43,10 @@ fn main() -> ExitCode {
     let uitest = args.iter().any(|a| a == "--uitest");
     let startup = args.iter().find(|a| !a.starts_with("--")).cloned();
 
+    // A launcher may append its own diagnostic argument to every program it starts. Only a real
+    // path opens a clip: anything else is ignored instead of failing on a file that is not a video.
+    let startup = startup.filter(|arg| std::path::Path::new(arg).is_file());
+
     match run(uitest, startup) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
