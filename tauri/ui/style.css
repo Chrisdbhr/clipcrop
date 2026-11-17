@@ -245,7 +245,76 @@ button.active { outline: 1px solid var(--accent); }
   background: #101010;
   touch-action: none;
   cursor: pointer;
+  /* Zoomed in, bands and markers run past the edges: clip them instead of painting over the page. */
+  overflow: hidden;
 }
+
+/* Ruler strip: ticks, labels and the zoom badge. Dragging it pans the window. */
+#ruler {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: 0;
+  height: 14px;
+  cursor: grab;
+}
+
+#ruler:active { cursor: grabbing; }
+
+#ruler .tick {
+  position: absolute;
+  bottom: 0;
+  width: 1px;
+  background: #3f3f3f;
+}
+
+#ruler .tick.minor { height: 3px; }
+#ruler .tick.major { height: 6px; background: #6d6d6d; }
+
+#ruler .tick-label {
+  position: absolute;
+  bottom: 7px;
+  left: 0;
+  transform: translateX(-50%);
+  font-size: 9px;
+  line-height: 1;
+  color: #8a8a8a;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+/* Faint vertical lines across the body: the zoom level stays readable between labels. */
+#grid {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: 14px;
+  bottom: 0;
+  pointer-events: none;
+}
+
+#grid .grid-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+#zoomBadge {
+  position: absolute;
+  right: 12px;
+  top: 1px;
+  font-size: 9px;
+  line-height: 1;
+  color: #6f6f6f;
+  cursor: pointer;
+  user-select: none;
+}
+
+#zoomBadge.zoomed { color: #9fc7ee; }
+#zoomBadge:hover { color: #fff; }
 
 #track {
   position: absolute;

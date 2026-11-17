@@ -58,6 +58,9 @@ const state = {
   playhead: 0,          // authoritative playhead for drawing, ahead of a pending seek
   lastSeek: 0,
   seekTimer: 0,
+  // Visible time window of the timeline, in seconds. `end: 0` means "the whole video", so a new
+  // clip needs no recompute and the reset state is the absence of a zoom.
+  view: { start: 0, end: 0 },
 };
 
 /** The area being edited. */
@@ -87,6 +90,9 @@ const newAreaBox = el('newArea');
 const subtitlePreview = el('subtitlePreview');
 const timeline = el('timeline');
 const track = el('track');
+const ruler = el('ruler');
+const grid = el('grid');
+const zoomBadge = el('zoomBadge');
 const bands = el('bands');
 const bandTip = el('bandTip');
 const inHandle = el('inHandle');
@@ -504,10 +510,64 @@ function renderGuides() {
   }
 }
 
-/** Seconds to pixels on the timeline, at the current width. */
+/** The smallest window the timeline can show: 200 ms across the whole width. */
+const MIN_VIEW_SPAN = 0.2;
+
+/** Start of the visible window, in seconds. */
+function viewStart() {
+  return state.view.end > 0 ? state.view.start : 0;
+}
+
+/** Length of the visible window, in seconds. */
+function viewSpan() {
+  return state.view.end > 0 ? state.view.end - state.view.start : duration();
+}
+
+/** How much the timeline is magnified: 1 is the whole video. */
+function zoomFactor() {
+  const span = viewSpan();
+  return span > 0 ? duration() / span : 1;
+}
+
+/** Width of the track in pixels. Falls back to the layout rect while the window is hidden. */
+function trackWidth() {
+  return track.clientWidth || track.getBoundingClientRect().width || 1;
+}
+
+/** Seconds to pixels on the timeline, at the current width and zoom. */
 function timeToPx(t) {
-  const d = duration();
-  return d > 0 ? (t / d) * track.clientWidth : 0;
+  const span = viewSpan();
+  return span > 0 ? ((t - viewStart()) / span) * trackWidth() : 0;
+}
+
+/** Pixels inside `#track` back to seconds, at the current zoom. */
+function pxToTime(px) {
+  return viewStart() + (px / trackWidth()) * viewSpan();
+}
+
+/** Shows a time window, clamped to the video, and redraws everything that depends on it. */
+function setView(start, span) {
+  const total = duration();
+  if (total <= 0) {
+    state.view = { start: 0, end: 0 };
+    return;
+  }
+  const wanted = Math.min(Math.max(span, MIN_VIEW_SPAN), total);
+  if (wanted >= total - 0.001) {
+    // Full width: back to the canonical "no zoom" state.
+    state.view = { start: 0, end: 0 };
+    renderTimeline();
+    return;
+  }
+  const from = Math.min(Math.max(start, 0), total - wanted);
+  state.view = { start: from, end: from + wanted };
+  renderTimeline();
+}
+
+/** Back to the whole video. */
+function resetView() {
+  state.view = { start: 0, end: 0 };
+  renderTimeline();
 }
 
 function renderTimeline() {
@@ -519,11 +579,95 @@ function renderTimeline() {
   timeline.hidden = false;
 
   renderBands(timeToPx);
+  renderRuler();
 
   inHandle.style.left = `${10 + timeToPx(state.trimIn)}px`;
   outHandle.style.left = `${10 + timeToPx(state.trimOut)}px`;
   playhead.style.left = `${10 + timeToPx(state.playhead)}px`;
   renderSubtitlePreview();
+}
+
+// ------------------------------------------------------------------ ruler
+
+/** Candidate label intervals, in seconds, coarsest first from the top of the zoom range. */
+const TICK_STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800];
+
+/** How far apart two labels must be before they stop being readable. */
+const MIN_LABEL_PX = 64;
+
+/** Last ruler state drawn, so the 60 fps redraw does not rebuild the same ticks. */
+let rulerKey = '';
+
+/** Label for a tick: `m:ss` normally, `m:ss.d` once the window is shorter than a few seconds. */
+function tickLabel(seconds, step) {
+  const total = Math.max(0, seconds);
+  const min = Math.floor(total / 60);
+  const sec = total - min * 60;
+  if (step < 1) {
+    return `${min}:${sec.toFixed(1).padStart(4, '0')}`;
+  }
+  return `${min}:${String(Math.round(sec)).padStart(2, '0')}`;
+}
+
+/** Draws the ruler ticks and the vertical grid lines that make the zoom level readable. */
+function renderRuler() {
+  const width = trackWidth();
+  const span = viewSpan();
+  if (width <= 0 || span <= 0) {
+    ruler.replaceChildren();
+    grid.replaceChildren();
+    zoomBadge.textContent = '1.0×';
+    rulerKey = '';
+    return;
+  }
+
+  // The ruler only changes when the window or the width does: skip the rebuild on every frame.
+  const key = `${width}|${viewStart().toFixed(4)}|${span.toFixed(4)}`;
+  if (key === rulerKey) return;
+  rulerKey = key;
+
+  const perSecond = width / span;
+  const step = TICK_STEPS.find((s) => s * perSecond >= MIN_LABEL_PX) || TICK_STEPS[TICK_STEPS.length - 1];
+  const minorStep = step / 5;
+  const minorPx = minorStep * perSecond;
+  const from = viewStart();
+  const to = from + span;
+
+  const nodes = [];
+  const lines = [];
+
+  if (minorPx >= 8) {
+    const first = Math.ceil(from / minorStep) * minorStep;
+    for (let t = first; t <= to + 1e-9; t += minorStep) {
+      const node = document.createElement('div');
+      node.className = 'tick minor';
+      node.style.left = `${timeToPx(t)}px`;
+      nodes.push(node);
+    }
+  }
+
+  const firstMajor = Math.ceil(from / step) * step;
+  for (let t = firstMajor; t <= to + 1e-9; t += step) {
+    const x = timeToPx(t);
+    const node = document.createElement('div');
+    node.className = 'tick major';
+    node.style.left = `${x}px`;
+    const label = document.createElement('span');
+    label.className = 'tick-label';
+    label.textContent = tickLabel(t, step);
+    node.appendChild(label);
+    nodes.push(node);
+
+    const line = document.createElement('div');
+    line.className = 'grid-line';
+    line.style.left = `${x}px`;
+    lines.push(line);
+  }
+
+  ruler.replaceChildren(...nodes);
+  grid.replaceChildren(...lines);
+  zoomBadge.textContent = `${zoomFactor().toFixed(1)}×`;
+  zoomBadge.classList.toggle('zoomed', state.view.end > 0);
 }
 
 /** Compact length for a band: milliseconds are kept, the rest is trimmed. */
@@ -614,9 +758,9 @@ function renderBands(toPx) {
 
 /** Width of one area's band, in pixels, at the current timeline scale. */
 function bandWidthPx(area) {
-  const d = duration();
-  const width = track.clientWidth;
-  return d > 0 ? ((area.trimOut - area.trimIn) / d) * width : 0;
+  const span = viewSpan();
+  const width = trackWidth();
+  return span > 0 ? ((area.trimOut - area.trimIn) / span) * width : 0;
 }
 
 /** Shows the length tooltip when the hovered band is too narrow to print it. */
@@ -630,8 +774,7 @@ function renderBandTip() {
     return;
   }
 
-  const d = duration();
-  const left = 10 + (d > 0 ? (target.trimIn / d) * track.clientWidth : 0) + width / 2;
+  const left = 10 + timeToPx(target.trimIn) + width / 2;
   bandTip.textContent = shortDuration(target.trimOut - target.trimIn);
   bandTip.style.left = `${left}px`;
   bandTip.hidden = false;
@@ -657,7 +800,7 @@ function subtitlesStale() {
 
 const HINTS = {
   video: 'Bordas: padrão cresce pelo centro · Alt ancora a borda · Shift trava a proporção · Shift+arraste cria área · Ctrl+clique apaga · R volta ao 9:16',
-  timeline: 'Dentro da área: esquerda define o início, direita o fim · fora dela estica a borda · Shift+arraste cria área · Ctrl+clique apaga · meio move só o cursor e toca ao soltar',
+  timeline: 'Dentro da área: esquerda define o início, direita o fim · fora dela estica a borda · Shift+arraste cria área · Ctrl+clique apaga · meio move só o cursor e toca ao soltar · roda dá zoom · Shift+roda move · clique no × volta ao vídeo inteiro',
 };
 
 function renderHint() {
@@ -957,6 +1100,9 @@ async function openPath(path) {
     state.nextAreaId = 2;
     state.playhead = 0;
     state.autoPlay = true;
+    // A new clip always opens at full width: a zoom belongs to the clip it was made on.
+    state.view = { start: 0, end: 0 };
+    rulerKey = '';
     resetHistory();
     populateAudio(media);
     ui.subtitleMode.value = 'none';
@@ -1221,6 +1367,7 @@ async function togglePlayback() {
 
 function tickPlayback(token = state.playToken) {
   if (!state.playing || token !== state.playToken) return;
+  followPlayhead();
   renderTimeline();
   if (video.currentTime >= state.trimOut - 1e-3) {
     // Loop inside the area: the picture only stops when the user says so.
@@ -1449,7 +1596,7 @@ function timelineTimeAt(clientX) {
   const rect = track.getBoundingClientRect();
   const width = rect.width || 1;
   const fraction = Math.min(Math.max((clientX - rect.left) / width, 0), 1);
-  return duration() * fraction;
+  return viewStart() + viewSpan() * fraction;
 }
 
 /** Sets the in or out point and drags the playhead along, so the cut frame is always visible. */
@@ -1494,11 +1641,11 @@ function onTimelinePointerDown(event) {
 
   const rect = track.getBoundingClientRect();
   const width = rect.width || 1;
-  const pxPerSecond = duration() > 0 ? width / duration() : 0;
+  const pxPerSecond = viewSpan() > 0 ? width / viewSpan() : 0;
   const t = snapToFrame(timelineTimeAt(event.clientX));
 
-  const inX = rect.left + state.trimIn * pxPerSecond;
-  const outX = rect.left + state.trimOut * pxPerSecond;
+  const inX = rect.left + (state.trimIn - viewStart()) * pxPerSecond;
+  const outX = rect.left + (state.trimOut - viewStart()) * pxPerSecond;
   const dIn = Math.abs(event.clientX - inX);
   const dOut = Math.abs(event.clientX - outX);
 
@@ -1563,7 +1710,7 @@ function onTimelinePointerDown(event) {
 
 function onTimelinePointerMove(event) {
   const drag = state.drag;
-  if (!drag || drag.kind === 'crop' || drag.kind === 'areaDraw') return;
+  if (!drag || drag.kind === 'crop' || drag.kind === 'areaDraw' || drag.kind === 'viewPan') return;
   const t = snapToFrame(timelineTimeAt(event.clientX));
 
   if (drag.kind === 'areaDrag') {
@@ -1577,7 +1724,7 @@ function onTimelinePointerMove(event) {
 
 function onTimelinePointerUp(event) {
   const drag = state.drag;
-  if (!drag || drag.kind === 'crop' || drag.kind === 'areaDraw') return;
+  if (!drag || drag.kind === 'crop' || drag.kind === 'areaDraw' || drag.kind === 'viewPan') return;
 
   state.drag = null;
   try { timeline.releasePointerCapture(event.pointerId); } catch { /* already released */ }
@@ -1620,6 +1767,68 @@ function onTimelinePointerUp(event) {
     startPlayback(state.playhead);
   } else {
     renderAll();
+  }
+}
+
+// ------------------------------------------------------------------ timeline zoom
+
+/** Wheel over the timeline zooms around the pointer; Shift+wheel pans the window. */
+function onTimelineWheel(event) {
+  if (!state.media) return;
+  event.preventDefault();
+
+  const rect = track.getBoundingClientRect();
+  const width = trackWidth();
+  const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+  const span = viewSpan();
+
+  if (event.shiftKey) {
+    // Pan: the wheel moves the window and the zoom stays exactly as it is.
+    setView(viewStart() + (delta / width) * span * 2, span);
+    return;
+  }
+
+  // Zoom: the time under the pointer must stay under the pointer.
+  const anchorPx = Math.min(Math.max(event.clientX - rect.left, 0), width);
+  const anchorTime = pxToTime(anchorPx);
+  const factor = Math.exp(delta * 0.0018);
+  const next = Math.min(Math.max(span * factor, MIN_VIEW_SPAN), duration());
+  setView(anchorTime - (anchorPx / width) * next, next);
+}
+
+/** Dragging the ruler pans the window, so a zoomed timeline can be walked without the wheel. */
+function onRulerPointerDown(event) {
+  if (!state.media) return;
+  event.preventDefault();
+  event.stopPropagation();
+  state.drag = { kind: 'viewPan', startX: event.clientX, startView: viewStart() };
+  try { ruler.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
+}
+
+function onRulerPointerMove(event) {
+  const drag = state.drag;
+  if (!drag || drag.kind !== 'viewPan') return;
+  event.stopPropagation();
+  const width = trackWidth();
+  const dx = event.clientX - drag.startX;
+  setView(drag.startView - (dx / width) * viewSpan(), viewSpan());
+}
+
+function onRulerPointerUp(event) {
+  if (!state.drag || state.drag.kind !== 'viewPan') return;
+  event.stopPropagation();
+  state.drag = null;
+  try { ruler.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+}
+
+/** Keeps the playhead inside the window while playing, so a zoomed view follows the cut. */
+function followPlayhead() {
+  if (!state.playing || state.view.end === 0) return;
+  const span = viewSpan();
+  const start = viewStart();
+  const margin = span * 0.15;
+  if (state.playhead > start + span - margin || state.playhead < start) {
+    setView(state.playhead - margin, span);
   }
 }
 
@@ -2007,6 +2216,21 @@ async function wire() {
   timeline.addEventListener('pointermove', onTimelinePointerMove);
   timeline.addEventListener('pointerup', onTimelinePointerUp);
   timeline.addEventListener('pointercancel', onTimelinePointerUp);
+  // Zoom with the wheel, anchored at the pointer. Not passive: the page must not scroll.
+  timeline.addEventListener('wheel', onTimelineWheel, { passive: false });
+
+  ruler.addEventListener('pointerdown', onRulerPointerDown);
+  ruler.addEventListener('pointermove', onRulerPointerMove);
+  ruler.addEventListener('pointerup', onRulerPointerUp);
+  ruler.addEventListener('pointercancel', onRulerPointerUp);
+  ruler.addEventListener('dblclick', (event) => {
+    event.preventDefault();
+    resetView();
+  });
+  zoomBadge.addEventListener('click', (event) => {
+    event.stopPropagation();
+    resetView();
+  });
 
   video.addEventListener('timeupdate', () => {
     if (!state.playing) return;
@@ -2227,6 +2451,15 @@ async function runSelfTest(clip) {
   // Which globals the webview actually exposes (diagnoses API drift between Tauri versions).
   const keys = Object.keys(window.__TAURI__ || {}).sort().join(',');
   await report(`info globals ${keys}`);
+
+  // The editor starts maximized. Measured, not assumed: a hidden window may report otherwise.
+  try {
+    const current = window.__TAURI__.window.getCurrentWindow();
+    const maximized = await current.isMaximized();
+    await report(`info window maximized=${maximized} size=${window.innerWidth}x${window.innerHeight}`);
+  } catch (err) {
+    await report(`info window state unavailable: ${err}`);
+  }
 
   // Pure geometry, mirroring clipcrop-core::crop_math (same cases as the Rust tests).
   const frame = { w: 1920, h: 1080 };
@@ -2520,6 +2753,71 @@ async function runSelfTest(clip) {
       `out=${state.trimOut.toFixed(3)} playhead=${state.playhead.toFixed(3)}`);
     fire('pointerup', 0, at(0.6));
     stopPlayback();
+
+    // Zoom: the wheel must magnify around the pointer, and the ruler must show the scale.
+    resetView();
+    const wheel = (fraction, deltaY, modifiers = {}) => timeline.dispatchEvent(new WheelEvent('wheel', {
+      deltaY,
+      clientX: at(fraction),
+      clientY: fakeRect.top + fakeRect.height / 2,
+      bubbles: true,
+      cancelable: true,
+      ...modifiers,
+    }));
+
+    const anchorBefore = pxToTime(at(0.25) - fakeRect.left);
+    wheel(0.25, -240);
+    const anchorAfter = pxToTime(at(0.25) - fakeRect.left);
+    await check('wheel zoom keeps the pointer time fixed',
+      Math.abs(anchorAfter - anchorBefore) < 0.05,
+      `before=${anchorBefore.toFixed(3)} after=${anchorAfter.toFixed(3)}`);
+    await check('wheel zoom shrinks the visible span',
+      state.view.end > 0 && viewSpan() < media.duration && zoomFactor() > 1,
+      `span=${viewSpan().toFixed(3)} zoom=${zoomFactor().toFixed(2)}x`);
+
+    const majorTicks = Array.from(ruler.querySelectorAll('.tick.major'));
+    const tickLefts = majorTicks.map((node) => parseFloat(node.style.left));
+    const gaps = tickLefts.slice(1).map((x, i) => x - tickLefts[i]);
+    await check('the ruler labels a zoomed timeline',
+      majorTicks.length >= 2 && gaps.every((g) => g >= 60),
+      `${majorTicks.length} ticks, gaps=${gaps.map((g) => g.toFixed(0)).join(',')}`);
+
+    const panStart = viewStart();
+    const panSpan = viewSpan();
+    wheel(0.5, 240, { shiftKey: true });
+    await check('shift+wheel pans without changing the zoom',
+      Math.abs(viewSpan() - panSpan) < 1e-6 && Math.abs(viewStart() - panStart) > 1e-6,
+      `start ${panStart.toFixed(3)} -> ${viewStart().toFixed(3)} span=${viewSpan().toFixed(3)}`);
+
+    // Dragging the ruler pans too, without touching the zoom.
+    const rulerStart = viewStart();
+    const rulerSpan = viewSpan();
+    const rulerEvent = (type, fraction) => ruler.dispatchEvent(new PointerEvent(type, {
+      button: 0,
+      buttons: type === 'pointerup' ? 0 : 1,
+      clientX: at(fraction),
+      clientY: 4,
+      bubbles: true,
+      cancelable: true,
+      pointerId: 1,
+    }));
+    rulerEvent('pointerdown', 0.5);
+    rulerEvent('pointermove', 0.25);
+    rulerEvent('pointerup', 0.25);
+    await check('dragging the ruler pans the window',
+      Math.abs(viewSpan() - rulerSpan) < 1e-6 && viewStart() > rulerStart,
+      `start ${rulerStart.toFixed(3)} -> ${viewStart().toFixed(3)} span=${viewSpan().toFixed(3)}`);
+
+    // Zoomed into the second half, a band that lives in the first one must be clipped.
+    setView(media.duration * 0.5, media.duration * 0.25);
+    await check('bands outside the window are clipped',
+      parseFloat(bands.children[0].style.left) < 0,
+      `band1.left=${bands.children[0].style.left}`);
+
+    zoomBadge.click();
+    await check('the zoom badge returns to the whole video',
+      state.view.end === 0 && Math.abs(viewSpan() - media.duration) < 1e-6,
+      `view=${JSON.stringify(state.view)} span=${viewSpan().toFixed(3)}`);
 
     track.getBoundingClientRect = realRect;
     state.areas = [{

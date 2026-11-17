@@ -25,6 +25,14 @@ Each band shows its own length, milliseconds included, and changes colour as it 
 
 The strip under the timeline is a read-only summary, not a form: the active area, its length with the same colour hint, the crop size, and the source's dimensions, frame rate and full length. The only controls there are **Áudio** and **Legenda**.
 
+### Timeline zoom
+
+The **mouse wheel** over the timeline zooms around the pointer: the moment under the cursor stays under the cursor, so you can dive into a cut without losing your place. **Shift+wheel** pans the window, and so does dragging the ruler strip at the top. The badge on the right shows the current magnification (`1.0×` is the whole video); clicking it — or double-clicking the ruler — goes back to full width.
+
+A ruler with labelled ticks sits above the track, with faint vertical grid lines running down the body, so the scale is readable at any zoom: the label interval is picked from `[0.1 … 1800]` s so two labels are never closer than 64 px, and ticks subdivide down to `step / 5`. While playing, a zoomed window follows the playhead instead of letting it run off the edge. Zoom resets when another clip is opened and is not stored in the project — it is a view, not an edit.
+
+The window opens maximized, so the timeline gets the full width of the screen.
+
 ### Crop
 
 - Drag a handle to resize. The default grows the rectangle **from its centre**; holding **Alt** anchors the opposite edge instead.

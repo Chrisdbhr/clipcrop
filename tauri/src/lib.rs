@@ -59,6 +59,8 @@ pub fn run(uitest: bool, startup: Option<String>) -> Result<(), String> {
             .inner_size(1180.0, 760.0)
             .min_inner_size(900.0, 620.0)
             .resizable(true)
+            // The editor lives on one screen: start maximized so the timeline has room.
+            .maximized(true)
             .visible(!uitest);
 
             // `initialization_script` runs before any page script, so the frontend can read these.
@@ -73,7 +75,15 @@ pub fn run(uitest: bool, startup: Option<String>) -> Result<(), String> {
                 log::info!("uitest window (hidden)");
             }
 
-            builder.build().map_err(|e| format!("could not create the window: {e}"))?;
+            let window = builder
+                .build()
+                .map_err(|e| format!("could not create the window: {e}"))?;
+            // Measured, not assumed: a hidden window may ignore `maximized` on some builds.
+            log::info!(
+                "window built: maximized={} visible={}",
+                window.is_maximized().unwrap_or(false),
+                window.is_visible().unwrap_or(false)
+            );
             Ok(())
         })
         .build(tauri::generate_context!())
