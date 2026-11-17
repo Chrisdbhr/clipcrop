@@ -49,6 +49,9 @@ const state = {
   playTo: null,
   // 'mp4' or 'gif' while an export runs, so the progress line names the right job.
   exportFormat: 'mp4',
+  // Where the caption block sits, as a fraction of the crop height. `null` uses the default for
+  // the aspect (58% on anything narrower than 16:9, 90% on a wide frame). Dragged on the preview.
+  captionY: null,
   // Project persistence: the sidecar file is only written once the current video is fully loaded,
   // so opening a clip cannot overwrite its saved areas with the default one.
   projectReady: false,
@@ -94,6 +97,7 @@ const cropLabel = el('cropLabel');
 const ghosts = el('ghosts');
 const newAreaBox = el('newArea');
 const subtitlePreview = el('subtitlePreview');
+const captionZone = el('captionZone');
 const timeline = el('timeline');
 const track = el('track');
 const ruler = el('ruler');
@@ -453,10 +457,98 @@ function fittedRect() {
   return { x: (box.width - w) / 2, y: (box.height - h) / 2, w, h, scale };
 }
 
+/** Caption geometry for a crop, mirroring `caption_layout` in clipcrop-core::whisper. */
+function captionLayoutFor(crop) {
+  const aspect = crop.h > 0 ? crop.w / crop.h : 0;
+  // Only 16:9 or wider keeps a lower third; everything narrower is short-form.
+  const shortForm = aspect < 16 / 9 - 1e-6;
+  return {
+    shortForm,
+    anchor: shortForm ? 0.58 : 0.9,
+    fontSize: Math.max(shortForm ? 24 : 20, Math.round(crop.h * (shortForm ? 0.04 : 0.045))),
+    marginX: Math.round(crop.w * (shortForm ? 0.08 : 0.05)),
+  };
+}
+
+/** Fraction of the crop height where the caption block sits. */
+function captionAnchor() {
+  return state.captionY ?? captionLayoutFor(state.crop).anchor;
+}
+
+/** Draws the draggable caption band, above the crop box so it is always grabbable. */
+function renderCaptionZone() {
+  if (!state.media || ui.subtitleMode.value === 'none') {
+    captionZone.hidden = true;
+    return;
+  }
+  const fit = fittedRect();
+  const crop = state.crop;
+  const layout = captionLayoutFor(crop);
+  const height = layout.fontSize * 1.7;
+  const y = crop.y + captionAnchor() * crop.h;
+
+  captionZone.hidden = false;
+  captionZone.style.left = `${fit.x + (crop.x + layout.marginX) * fit.scale}px`;
+  captionZone.style.width = `${Math.max(8, (crop.w - layout.marginX * 2) * fit.scale)}px`;
+  captionZone.style.top = `${fit.y + (y - height / 2) * fit.scale}px`;
+  captionZone.style.height = `${Math.max(8, height * fit.scale)}px`;
+  captionZone.classList.toggle('dragging', !!state.drag && state.drag.kind === 'captionY');
+}
+
+/** Moves the caption band to the pointer and redraws the preview. */
+function onCaptionZonePointerDown(event) {
+  if (!state.media || event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  state.drag = { kind: 'captionY', startY: captionAnchor() };
+  try { captionZone.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
+  renderCaptionZone();
+}
+
+function onCaptionZonePointerMove(event) {
+  const drag = state.drag;
+  if (!drag || drag.kind !== 'captionY') return;
+  event.stopPropagation();
+  const point = stagePoint(event.clientX, event.clientY);
+  const crop = state.crop;
+  const fraction = crop.h > 0 ? (point.y - crop.y) / crop.h : 0.5;
+  state.captionY = Math.min(Math.max(fraction, 0.05), 0.95);
+  renderCaptionZone();
+  renderSubtitlePreview();
+}
+
+function onCaptionZonePointerUp(event) {
+  const drag = state.drag;
+  if (!drag || drag.kind !== 'captionY') return;
+  event.stopPropagation();
+  state.drag = null;
+  try { captionZone.releasePointerCapture(event.pointerId); } catch { /* already released */ }
+  renderCaptionZone();
+  if (Math.abs(captionAnchor() - drag.startY) > 1e-4) applyCaptionAnchor();
+}
+
+/** Rewrites the ASS of every captioned area so the burned text moves with the band. */
+async function applyCaptionAnchor() {
+  const y = captionAnchor();
+  for (const area of state.areas) {
+    if (!area.subtitles || !area.subtitles.ass) continue;
+    try {
+      const text = await invoke('set_caption_y', { path: area.subtitles.ass, captionY: y });
+      area.subtitles.assText = text;
+      area.subtitles.parsed = null;
+    } catch (err) {
+      logFrontend('warn', `caption anchor failed for ${area.subtitles.ass}: ${err}`);
+    }
+  }
+  renderSubtitlePreview();
+  saveProjectNow();
+}
+
 function renderCrop() {
   if (!state.media) {
     cropbox.hidden = true;
     ghosts.hidden = true;
+    captionZone.hidden = true;
     return;
   }
   const fit = fittedRect();
@@ -471,6 +563,7 @@ function renderCrop() {
   cropLabel.textContent = `${position} · ${ratio}${state.crop.w}×${state.crop.h} @ ${state.crop.x},${state.crop.y}`;
 
   renderGhosts(fit);
+  renderCaptionZone();
 }
 
 /** Outlines of the areas that are not active; the active one owns the handles. */
@@ -963,6 +1056,8 @@ function projectData() {
     active: state.active,
     primaryAudio: primaryAudioIndex(),
     subtitleMode: ui.subtitleMode.value,
+    // Where the caption band sits; null means "the default for the aspect".
+    captionY: state.captionY,
     areas: state.areas.map((area) => ({
       crop: { ...area.crop },
       trimIn: area.trimIn,
@@ -1052,6 +1147,10 @@ async function applyProject(project, media) {
     }
   }
   if (project.subtitleMode) ui.subtitleMode.value = project.subtitleMode;
+  // A saved anchor only means something when it is a real fraction.
+  state.captionY = Number.isFinite(Number(project.captionY)) && project.captionY !== null
+    ? Math.min(Math.max(Number(project.captionY), 0.05), 0.95)
+    : null;
 }
 
 /** Loads the sidecar project for `media`, if it exists and still describes this file. */
@@ -1139,6 +1238,8 @@ async function openPath(path) {
     // A new clip always opens at full width: a zoom belongs to the clip it was made on.
     state.view = { start: 0, end: 0 };
     rulerKey = '';
+    // The caption anchor belongs to the project, not to the app.
+    state.captionY = null;
     resetHistory();
     populateAudio(media);
     ui.subtitleMode.value = 'none';
@@ -2093,6 +2194,7 @@ async function transcribe() {
         outputWidth: out.w,
         outputHeight: out.h,
         suffix,
+        captionY: state.captionY,
       });
       area.subtitles = { ...result, start: area.trimIn, end: area.trimOut };
     } catch (err) {
@@ -2267,6 +2369,7 @@ async function wire() {
     // caption must appear where the playhead is now, not where it was when the menu was opened.
     if (state.playing) state.playhead = video.currentTime;
     renderFields();
+    renderCrop();
     renderSubtitlePreview();
     saveProjectNow();
   });
@@ -2286,6 +2389,10 @@ async function wire() {
   stage.addEventListener('pointerup', onStagePointerUp);
   stage.addEventListener('pointercancel', onStagePointerUp);
   ghosts.addEventListener('pointerdown', onGhostPointerDown);
+  captionZone.addEventListener('pointerdown', onCaptionZonePointerDown);
+  captionZone.addEventListener('pointermove', onCaptionZonePointerMove);
+  captionZone.addEventListener('pointerup', onCaptionZonePointerUp);
+  captionZone.addEventListener('pointercancel', onCaptionZonePointerUp);
 
   // The hint line follows the pointer: crop shortcuts over the picture, timeline ones over it.
   stage.addEventListener('pointermove', () => {
@@ -3199,6 +3306,65 @@ async function runSelfTest(clip) {
     dragHandle(eHandle, toStageX(520), eY, toStageX(620), eY, { altKey: true });
     await check('alt anchors the opposite edge', state.crop.x === 200 && state.crop.w === 420,
       `x=${state.crop.x} w=${state.crop.w}`);
+
+    // Caption band: visible while burning, above the crop box, and draggable.
+    state.crop = { x: 0, y: 0, w: 320, h: 320 };
+    ui.subtitleMode.value = 'burn';
+    // The ASS from the transcription above is still on disk; point the area at it again.
+    const assPath = `${clip.replace(/\.[^.]+$/, '')}_clip.ass`;
+    state.areas[0].subtitles = {
+      srt: `${clip.replace(/\.[^.]+$/, '')}_clip.srt`,
+      ass: assPath,
+      assText: await invoke('read_text', { path: assPath }),
+      start: 0,
+      end: media.duration,
+      language: 'pt',
+      words: 6,
+    };
+    renderCrop();
+    await check('caption band shows while burning', captionZone.hidden === false,
+      `hidden=${captionZone.hidden}`);
+    const zoneZ = Number(getComputedStyle(captionZone).zIndex) || 0;
+    const cropZ = Number(getComputedStyle(cropbox).zIndex) || 0;
+    await check('caption band sits above the crop box', zoneZ > cropZ,
+      `caption=${zoneZ} crop=${cropZ}`);
+
+    const zoneRect = { left: 0, top: 0, right: 800, bottom: 450, width: 800, height: 450, x: 0, y: 0 };
+    const realZoneRect = stage.getBoundingClientRect.bind(stage);
+    stage.getBoundingClientRect = () => zoneRect;
+    renderCrop();
+    const zoneScale = Math.min(zoneRect.width / media.displayWidth, zoneRect.height / media.displayHeight);
+    const zoneX = (zoneRect.width - media.displayWidth * zoneScale) / 2;
+    const zoneY = (zoneRect.height - media.displayHeight * zoneScale) / 2;
+    const zoneEvent = (type, videoY) => captionZone.dispatchEvent(new PointerEvent(type, {
+      button: 0,
+      buttons: type === 'pointerup' ? 0 : 1,
+      clientX: zoneX + 160 * zoneScale,
+      clientY: zoneY + videoY * zoneScale,
+      bubbles: true,
+      cancelable: true,
+      pointerId: 1,
+    }));
+    const captionAnchorBefore = captionAnchor();
+    zoneEvent('pointerdown', 320 * captionAnchorBefore);
+    zoneEvent('pointermove', 320 * 0.2);
+    zoneEvent('pointerup', 320 * 0.2);
+    await check('dragging the caption band moves the anchor',
+      Math.abs(state.captionY - 0.2) < 0.03, `captionY=${state.captionY}`);
+    await new Promise((r) => setTimeout(r, 400));
+    const movedAss = await invoke('read_text', { path: state.areas[0].subtitles.ass });
+    await check('the ASS file follows the caption band',
+      movedAss.includes(',384)}') && !movedAss.includes(',1114)}'),
+      movedAss.split('\n').find((line) => line.includes('\\pos(')) || 'no pos line');
+    stage.getBoundingClientRect = realZoneRect;
+
+    ui.subtitleMode.value = 'none';
+    renderCrop();
+    await check('caption band hides with no subtitles', captionZone.hidden === true,
+      `hidden=${captionZone.hidden}`);
+    ui.subtitleMode.value = 'burn';
+    state.crop = defaultCrop({ w: media.displayWidth, h: media.displayHeight });
+    renderCrop();
 
     stage.getBoundingClientRect = realStageRect;
     state.crop = defaultCrop({ w: media.displayWidth, h: media.displayHeight });

@@ -92,7 +92,11 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item tauri/target/release/ClipCrop.exe dist/ClipCrop.exe
           Get-Item dist/ClipCrop.exe | Select-Object Name, Length
-          gh release create $version dist/ClipCrop.exe `
+          # A zip is what the Chris Jogos launcher installs: it downloads
+          # releases/latest/download/ClipCrop.zip and extracts it into the game folder.
+          Compress-Archive -Path dist/ClipCrop.exe -DestinationPath dist/ClipCrop.zip -Force
+          Get-Item dist/ClipCrop.zip | Select-Object Name, Length
+          gh release create $version dist/ClipCrop.exe dist/ClipCrop.zip `
             --target ${{ github.sha }} `
             --title $version `
             --notes-file notes.md `

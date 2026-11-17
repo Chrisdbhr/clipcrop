@@ -200,6 +200,8 @@ pub struct TranscriptResult {
 /// `suffix` keeps one pair of files per area (`_area2`, `_area3`), so a multi-area export can burn
 /// the right captions into each segment.
 #[tauri::command]
+// One flat argument list is what the webview sends; a struct would only rename the same fields.
+#[allow(clippy::too_many_arguments)]
 pub fn transcribe(
     state: State<'_, AppState>,
     path: String,
@@ -208,6 +210,8 @@ pub fn transcribe(
     output_width: i32,
     output_height: i32,
     suffix: Option<String>,
+    // Fraction of the height where the caption block sits; `None` uses the layout default.
+    caption_y: Option<f64>,
 ) -> Result<TranscriptResult, String> {
     let tools = state.tools()?;
     let setup = whisper::detect()?;
@@ -269,7 +273,7 @@ pub fn transcribe(
     let suffix = suffix.unwrap_or_default();
     let clip = source.with_file_name(format!("{stem}_clip{suffix}.mp4"));
     let size = SizeI::new(output_width.max(2), output_height.max(2));
-    let (srt, ass) = whisper::write_subtitles(&transcript, &clip, size)?;
+    let (srt, ass) = whisper::write_subtitles(&transcript, &clip, size, caption_y)?;
 
     log::info!(
         "transcript: {} words, language {}",
@@ -372,6 +376,19 @@ pub fn load_project(source: String) -> Result<Option<String>, String> {
 #[tauri::command]
 pub fn read_text(path: String) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Moves the caption block in an existing ASS to `caption_y` (fraction of the height).
+///
+/// The user drags the caption band on the preview after transcribing; re-running whisper for a
+/// position change would be absurd, so the `\pos` lines are rewritten in place.
+#[tauri::command]
+pub fn set_caption_y(path: String, caption_y: f64) -> Result<String, String> {
+    let ass = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+    let (moved, count) = whisper::move_captions(&ass, caption_y);
+    std::fs::write(&path, &moved).map_err(|e| format!("{path}: {e}"))?;
+    log::info!("caption anchor {caption_y:.3} -> {path} ({count} lines)");
+    Ok(moved)
 }
 
 /// Removes the sidecar project, so the next open starts from the default area.

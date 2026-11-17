@@ -319,30 +319,39 @@ pub struct CaptionLayout {
     pub font_size: i32,
     pub centre_y: i32,
     pub margin_x: i32,
-    pub vertical: bool,
+    /// True for anything narrower than 16:9: the short-form style (centred, 3 words).
+    pub short_form: bool,
 }
+
+/// Aspect ratio from which a video counts as "wide": 16:9.
+pub const WIDE_ASPECT: f64 = 16.0 / 9.0;
 
 /// Caption geometry for an output size.
 ///
-/// Vertical **and square** video follow the short-form style: at most three words per caption,
-/// with the block a little below the centre (58% of the height). That clears the top bar and the
-/// bottom UI on a 1080x1920 frame, and keeps square posts readable without sinking into the
-/// bottom of the picture. Horizontal video keeps a conventional lower third.
+/// Only **16:9 or wider** gets a conventional lower third. Everything narrower — 4:3, square,
+/// vertical — follows the short-form style: the block sits a little below the centre (58% of the
+/// height), which is where TikTok and Reels put it and where the eye is already looking. A 4:3
+/// frame with captions at 90% would sit on the very edge of the picture.
 pub fn caption_layout(size: SizeI) -> CaptionLayout {
-    let vertical = size.h >= size.w;
-    if vertical {
+    let aspect = if size.h > 0 {
+        size.w as f64 / size.h as f64
+    } else {
+        0.0
+    };
+    let short_form = aspect < WIDE_ASPECT - 1e-6;
+    if short_form {
         CaptionLayout {
             font_size: ((size.h as f64 * 0.040).round() as i32).max(24),
             centre_y: (size.h as f64 * 0.58).round() as i32,
             margin_x: (size.w as f64 * 0.08).round() as i32,
-            vertical,
+            short_form,
         }
     } else {
         CaptionLayout {
             font_size: ((size.h as f64 * 0.045).round() as i32).max(20),
             centre_y: (size.h as f64 * 0.90).round() as i32,
             margin_x: (size.w as f64 * 0.05).round() as i32,
-            vertical,
+            short_form,
         }
     }
 }
@@ -356,12 +365,18 @@ fn ass_escape(text: &str) -> String {
 
 /// Builds an Advanced SubStation Alpha file with short caption chunks.
 ///
-/// Vertical video gets at most 3 words per caption, which is the short-burst style short-form
-/// platforms use; horizontal keeps 8 so the line does not flicker.
-pub fn build_ass(transcript: &Transcript, size: SizeI) -> String {
+/// Every caption holds at most **3 words**, on any aspect: a sentence is fragmented into
+/// three-word bursts, which is what short-form editing looks like and what keeps a long line from
+/// covering the picture. A pause or a long chunk also ends one early.
+///
+/// `anchor_y` is a fraction of the height (0..1) where the block sits; `None` uses the default for
+/// the aspect. The user can drag the caption band on the preview, and that value lands here.
+pub fn build_ass(transcript: &Transcript, size: SizeI, anchor_y: Option<f64>) -> String {
     let layout = caption_layout(size);
-    let max_words = if layout.vertical { 3 } else { 8 };
-    let chunks = chunk_words(&transcript.words, max_words, 0.5, if layout.vertical { 2.2 } else { 4.0 });
+    let centre_y = anchor_y
+        .map(|y| (size.h.max(2) as f64 * y.clamp(0.05, 0.95)).round() as i32)
+        .unwrap_or(layout.centre_y);
+    let chunks = chunk_words(&transcript.words, 3, 0.5, 2.2);
 
     let mut out = String::new();
     out.push_str("[Script Info]\n");
@@ -393,7 +408,7 @@ pub fn build_ass(transcript: &Transcript, size: SizeI) -> String {
             ass_time(chunk.start),
             ass_time(chunk.end),
             size.w / 2,
-            layout.centre_y,
+            centre_y,
             ass_escape(&chunk.text)
         ));
     }
@@ -405,12 +420,46 @@ pub fn write_subtitles(
     transcript: &Transcript,
     video: &Path,
     size: SizeI,
+    anchor_y: Option<f64>,
 ) -> Result<(PathBuf, PathBuf), String> {
     let srt = video.with_extension("srt");
     let ass = video.with_extension("ass");
     std::fs::write(&srt, build_srt(transcript)).map_err(|e| e.to_string())?;
-    std::fs::write(&ass, build_ass(transcript, size)).map_err(|e| e.to_string())?;
+    std::fs::write(&ass, build_ass(transcript, size, anchor_y)).map_err(|e| e.to_string())?;
     Ok((srt, ass))
+}
+
+/// Moves every caption in an existing ASS to `anchor_y` (a fraction of PlayResY).
+///
+/// The transcript is not kept around, so a drag after transcribing rewrites the `\pos` lines
+/// instead of re-running whisper. Returns how many lines moved.
+pub fn move_captions(ass_text: &str, anchor_y: f64) -> (String, usize) {
+    let play_res_y = ass_text
+        .lines()
+        .find_map(|line| line.strip_prefix("PlayResY:"))
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(1080.0);
+    let y = (play_res_y * anchor_y.clamp(0.05, 0.95)).round() as i32;
+
+    let mut moved = 0usize;
+    let mut out = String::with_capacity(ass_text.len());
+    for line in ass_text.lines() {
+        // `{\pos(x,y)}` is the only override we write; keep x, replace y.
+        if let Some(pos) = line.find("\\pos(")
+            && let Some(close) = line[pos..].find(')')
+            && let Some((x, _)) = line[pos + 5..pos + close].split_once(',')
+        {
+            out.push_str(&line[..pos + 5]);
+            out.push_str(&format!("{x},{y}"));
+            out.push_str(&line[pos + close..]);
+            out.push('\n');
+            moved += 1;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, moved)
 }
 
 #[cfg(test)]
@@ -504,7 +553,7 @@ mod tests {
     #[test]
     fn vertical_captions_sit_just_below_the_centre() {
         let layout = caption_layout(SizeI::new(1080, 1920));
-        assert!(layout.vertical);
+        assert!(layout.short_form);
         // 58% of 1920 = 1114, a little below the centre and above the 484 px bottom dead zone.
         assert_eq!(layout.centre_y, 1114);
         assert!(layout.centre_y < 1920 - 484, "must clear the bottom UI");
@@ -516,23 +565,31 @@ mod tests {
     #[test]
     fn square_video_uses_the_same_short_form_layout() {
         let layout = caption_layout(SizeI::new(1080, 1080));
-        assert!(layout.vertical, "a square frame is not horizontal");
+        assert!(layout.short_form, "a square frame is not wide");
         assert_eq!(layout.centre_y, 626);
         assert_eq!(layout.margin_x, 86);
         assert_eq!(layout.font_size, 43);
     }
 
     #[test]
+    fn four_by_three_is_short_form_too() {
+        // 4:3 is narrower than 16:9: captions belong near the centre, not on the bottom edge.
+        let layout = caption_layout(SizeI::new(1440, 1080));
+        assert!(layout.short_form);
+        assert_eq!(layout.centre_y, 626);
+    }
+
+    #[test]
     fn horizontal_captions_use_a_lower_third() {
         let layout = caption_layout(SizeI::new(1920, 1080));
-        assert!(!layout.vertical);
+        assert!(!layout.short_form);
         assert_eq!(layout.centre_y, 972);
         assert_eq!(layout.font_size, 49);
     }
 
     #[test]
     fn vertical_ass_uses_three_words_per_caption() {
-        let ass = build_ass(&transcript(), SizeI::new(1080, 1920));
+        let ass = build_ass(&transcript(), SizeI::new(1080, 1920), None);
         assert!(ass.contains("PlayResX: 1080"));
         assert!(ass.contains("PlayResY: 1920"));
         assert!(ass.contains("{\\pos(540,1114)}olá pessoal hoje"));
@@ -543,16 +600,34 @@ mod tests {
 
     #[test]
     fn square_ass_also_caps_at_three_words() {
-        let ass = build_ass(&transcript(), SizeI::new(1080, 1080));
+        let ass = build_ass(&transcript(), SizeI::new(1080, 1080), None);
         assert!(ass.contains("{\\pos(540,626)}olá pessoal hoje"));
         assert!(!ass.contains("olá pessoal hoje vamos"), "must not exceed 3 words");
     }
 
     #[test]
-    fn horizontal_ass_allows_longer_lines() {
-        let ass = build_ass(&transcript(), SizeI::new(1920, 1080));
-        assert!(ass.contains("olá pessoal hoje vamos ver"));
-        assert!(ass.contains("{\\pos(960,972)}"));
+    fn a_wide_video_also_caps_at_three_words() {
+        let ass = build_ass(&transcript(), SizeI::new(1920, 1080), None);
+        assert!(!ass.contains("olá pessoal hoje vamos"), "must not exceed 3 words");
+        assert!(ass.contains("{\\pos(960,972)}olá pessoal hoje"));
+    }
+
+    #[test]
+    fn a_custom_anchor_moves_every_caption() {
+        let ass = build_ass(&transcript(), SizeI::new(1080, 1920), Some(0.25));
+        assert!(ass.contains("{\\pos(540,480)}olá pessoal hoje"));
+        assert!(!ass.contains("{\\pos(540,1114)}"));
+    }
+
+    #[test]
+    fn move_captions_rewrites_the_y_and_keeps_the_rest() {
+        let ass = build_ass(&transcript(), SizeI::new(1080, 1920), None);
+        let (moved_ass, moved) = move_captions(&ass, 0.75);
+        assert!(moved >= 3, "moved {moved}");
+        assert!(moved_ass.contains("{\\pos(540,1440)}olá pessoal hoje"));
+        assert!(moved_ass.contains("PlayResY: 1920"));
+        assert!(moved_ass.contains("[Events]"));
+        assert!(moved_ass.contains("0:00:00.00,0:00:00.90"), "timing must survive");
     }
 
     #[test]
@@ -561,7 +636,7 @@ mod tests {
             language: "pt".into(),
             words: vec![word(0.0, 0.5, "{test}")],
         };
-        let ass = build_ass(&t, SizeI::new(1080, 1920));
+        let ass = build_ass(&t, SizeI::new(1080, 1920), None);
         assert!(ass.contains("(test)"));
         assert!(!ass.contains("{{"));
     }

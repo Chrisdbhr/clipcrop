@@ -157,9 +157,37 @@ button.active { outline: 1px solid var(--accent); }
   pointer-events: none;
 }
 
+/* Caption band: where the burned ASS will land. Above the crop box, so it is always grabbable. */
+#captionZone {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px dashed rgba(79, 155, 224, 0.9);
+  background: rgba(79, 155, 224, 0.12);
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+#captionZone .caption-zone-label {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(255, 255, 255, 0.75);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  pointer-events: none;
+}
+
+#captionZone.dragging {
+  border-color: #fff;
+  background: rgba(79, 155, 224, 0.22);
+}
+
 /* Caption preview: exactly where the burned ASS will land inside the crop. */
 #subtitlePreview {
   position: absolute;
+  z-index: 6;
   transform: translate(-50%, -50%);
   color: #fff;
   font-family: Arial, sans-serif;

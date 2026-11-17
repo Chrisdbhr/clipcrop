@@ -157,7 +157,7 @@ fn embedded_subtitles_become_a_soft_track() {
     let source = vertical_clip(&tools.ffmpeg, &dir);
     let size = SizeI::new(1080, 1920);
 
-    let (srt, _ass) = whisper::write_subtitles(&sample_transcript(), &source, size).expect("subs");
+    let (srt, _ass) = whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
 
     let mut request = base_request(&source, size);
     request.subtitle_mode = SubtitleMode::Embed;
@@ -191,7 +191,7 @@ fn burned_captions_draw_white_pixels_in_the_tiktok_band() {
     let source = vertical_clip(&tools.ffmpeg, &dir);
     let size = SizeI::new(1080, 1920);
 
-    let (_srt, ass) = whisper::write_subtitles(&sample_transcript(), &source, size).expect("subs");
+    let (_srt, ass) = whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
 
     let mut request = base_request(&source, size);
     request.subtitle_mode = SubtitleMode::Burn;
@@ -223,7 +223,7 @@ fn gif_burns_captions_too() {
     let source = vertical_clip(&tools.ffmpeg, &dir);
     let size = SizeI::new(1080, 1920);
 
-    let (_srt, ass) = whisper::write_subtitles(&sample_transcript(), &source, size).expect("subs");
+    let (_srt, ass) = whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
     let mut request = base_request(&source, size);
     request.format = OutputFormat::Gif;
     request.subtitle_mode = SubtitleMode::Burn;
@@ -253,9 +253,9 @@ fn concatenated_areas_burn_their_own_captions() {
     let size = SizeI::new(1080, 1920);
 
     let (_srt_a, ass_a) =
-        whisper::write_subtitles(&sample_transcript(), &source, size).expect("subs a");
+        whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs a");
     let (_srt_b, ass_b) =
-        whisper::write_subtitles(&sample_transcript(), &source, size).expect("subs b");
+        whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs b");
 
     let mut request = base_request(&source, size);
     request.subtitle_mode = SubtitleMode::Burn;
@@ -305,7 +305,7 @@ fn horizontal_clip_keeps_captions_in_the_lower_third() {
     );
     let size = SizeI::new(1920, 1080);
 
-    let (_srt, ass) = whisper::write_subtitles(&sample_transcript(), &source, size).expect("subs");
+    let (_srt, ass) = whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
     let mut request = base_request(&source, size);
     request.subtitle_mode = SubtitleMode::Burn;
     request.subtitle_file = Some(ass.to_string_lossy().into_owned());

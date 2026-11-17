@@ -6,6 +6,8 @@ Cut one range out of a video, crop a rectangle, save the result next to the sour
 
 The button downloads the newest release. The badge shows which version that is, and the release workflow updates it on every tag.
 
+Every release also ships `ClipCrop.zip`, which is what the [Chris Jogos launcher](https://public.chrisjogos.com/launcher/setup/chrisjogoslauncher-win-Setup.exe) installs: the content entry points at `releases/latest/download/ClipCrop.zip`, so a new release reaches the launcher without touching the site.
+
 ## How it works
 
 Open a clip, then work on the timeline and on the preview. The crop starts as the largest 9:16 rectangle, because that is the shape short-form video wants.
@@ -110,7 +112,9 @@ Lookup order: `whisper.json` next to the executable (or in `%APPDATA%\ClipCrop`)
 
 The **Legenda** selector decides how the text reaches the video: `embutida` adds a soft `mov_text` track you can turn off in the player, `queimada` draws it into the picture. Embedded tracks need a single area; burned captions work with any number.
 
-Burned captions use the short-form layout on vertical **and square** video: the block sits a little below the centre (58% of the height), with 8% side margins and at most 3 words per caption. That clears the top bar and the bottom UI of a 1080x1920 frame, and keeps a square post out of the bottom edge. Horizontal video gets a normal lower third with longer lines.
+Burned captions use the short-form layout on **anything narrower than 16:9** — vertical, square and even 4:3: at most **3 words per caption**, with the block a little below the centre (58% of the height) and 8% side margins. Only a 16:9 or wider frame keeps a conventional lower third. A sentence is fragmented into three-word bursts, which is what short-form editing looks like and what keeps one long line from covering the picture.
+
+The caption band is drawn on the preview as a dashed strip and can be **dragged up or down**; the ASS behind it is rewritten in place, so the burned text moves with it without transcribing again. The strip sits above the crop box, so it stays grabbable. Its position is saved in the project file.
 
 The preview follows the playhead, not the active area: while playing, the caption switches by itself as the cursor crosses from one area into the next, and changing the Legenda selector uses the cursor position at that moment.
 

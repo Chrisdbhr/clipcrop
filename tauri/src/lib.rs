@@ -43,6 +43,7 @@ pub fn run(uitest: bool, startup: Option<String>) -> Result<(), String> {
             commands::save_project,
             commands::load_project,
             commands::read_text,
+            commands::set_caption_y,
             commands::delete_project,
             commands::open_log,
             commands::log_frontend,
