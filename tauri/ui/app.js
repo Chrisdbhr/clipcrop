@@ -36,6 +36,7 @@ const state = {
   hover: null,          // 'video' | 'timeline' | null — decides the hint line
   hoverBand: -1,        // area under the pointer on the timeline, for Ctrl-to-delete
   ctrlDown: false,      // Ctrl held: a click on a band would delete it
+  shiftDown: false,     // Shift held: a drag on a band moves it instead of creating one
   busy: false,
   playing: false,
   // The picture keeps moving until the user presses stop: playback loops inside the active area
@@ -43,6 +44,9 @@ const state = {
   autoPlay: true,
   // Bumped on every start, so a stale requestAnimationFrame loop cannot double up with a new one.
   playToken: 0,
+  // When set, playback runs freely to this second instead of looping inside the active area.
+  // A middle click outside every area uses it, so the click plays where it landed.
+  playTo: null,
   // Project persistence: the sidecar file is only written once the current video is fully loaded,
   // so opening a clip cannot overwrite its saved areas with the default one.
   projectReady: false,
@@ -735,8 +739,12 @@ function renderBands(toPx) {
     const node = bands.children[index];
     node.classList.toggle('active', index === state.active);
     node.classList.remove('drawing');
-    // Ctrl+hover marks the area a click would delete.
+    // Ctrl+hover marks the area a click would delete; Shift+hover marks the one a drag would move.
     node.classList.toggle('deleting', state.ctrlDown && index === state.hoverBand);
+    const movable = state.drag && state.drag.kind === 'areaMove'
+      ? state.drag.index === index
+      : state.shiftDown && index === state.hoverBand;
+    node.classList.toggle('moving', movable);
     const width = Math.max(1, toPx(a.trimOut) - toPx(a.trimIn));
     node.style.left = `${10 + toPx(a.trimIn)}px`;
     node.style.width = `${width}px`;
@@ -749,11 +757,20 @@ function renderBands(toPx) {
     const to = Math.max(drawing.startTime, drawing.endTime);
     const width = Math.max(1, toPx(to) - toPx(from));
     node.classList.add('drawing');
-    node.classList.remove('active', 'deleting');
+    node.classList.remove('active', 'deleting', 'moving');
     node.style.left = `${10 + toPx(from)}px`;
     node.style.width = `${width}px`;
     decorateBand(node, to - from, width);
   }
+
+  updateTimelineCursor();
+}
+
+/** Cursor feedback: grab over a movable band, grabbing while it is being dragged. */
+function updateTimelineCursor() {
+  const moving = !!state.drag && state.drag.kind === 'areaMove';
+  timeline.classList.toggle('moving', moving);
+  timeline.classList.toggle('move-ready', !moving && state.shiftDown && state.hoverBand >= 0);
 }
 
 /** Width of one area's band, in pixels, at the current timeline scale. */
@@ -800,7 +817,7 @@ function subtitlesStale() {
 
 const HINTS = {
   video: 'Bordas: padrão cresce pelo centro · Alt ancora a borda · Shift trava a proporção · Shift+arraste cria área · Ctrl+clique apaga · R volta ao 9:16',
-  timeline: 'Dentro da área: esquerda define o início, direita o fim · fora dela estica a borda · Shift+arraste cria área · Ctrl+clique apaga · meio move só o cursor e toca ao soltar · roda dá zoom · Shift+roda move · clique no × volta ao vídeo inteiro',
+  timeline: 'Dentro da área: esquerda define o início, direita o fim · fora dela estica a borda · Shift+arraste dentro move a área, fora cria outra · Ctrl+clique apaga · meio toca do ponto clicado · roda dá zoom · Shift+roda move · clique no × volta ao vídeo inteiro',
 };
 
 function renderHint() {
@@ -1301,7 +1318,7 @@ function toggleMute() {
  * `mutedFallback` is for actions the user just triggered: if the browser refuses audible playback
  * the picture still moves. Automatic playback passes false, because silent autoplay looks broken.
  */
-async function startPlayback(from, mutedFallback = true) {
+async function startPlayback(from, mutedFallback = true, playTo = null) {
   if (!state.media) return;
   if (state.trimOut - state.trimIn < 0.05) {
     setStatus('Seleção curta demais para tocar.', true);
@@ -1309,6 +1326,8 @@ async function startPlayback(from, mutedFallback = true) {
   }
 
   state.autoPlay = true;
+  // `playTo` set means free playback: stop at that second instead of looping inside the area.
+  state.playTo = playTo;
   const token = ++state.playToken;
 
   // Jump and play without awaiting anything in between: the browser only allows audible playback
@@ -1369,7 +1388,14 @@ function tickPlayback(token = state.playToken) {
   if (!state.playing || token !== state.playToken) return;
   followPlayhead();
   renderTimeline();
-  if (video.currentTime >= state.trimOut - 1e-3) {
+  // Free playback (a middle click outside every area) runs to the end of the file and stops;
+  // inside an area the picture loops until the user says so.
+  if (state.playTo !== null) {
+    if (video.currentTime >= state.playTo - 1e-3) {
+      stopPlayback();
+      return;
+    }
+  } else if (video.currentTime >= state.trimOut - 1e-3) {
     // Loop inside the area: the picture only stops when the user says so.
     video.currentTime = state.trimIn;
     state.playhead = state.trimIn;
@@ -1387,6 +1413,7 @@ function resumeIfAutoPlay() {
 function stopPlayback() {
   // Invalidate any pending play() and the current rAF loop.
   state.playToken += 1;
+  state.playTo = null;
   if (!state.playing) return;
   state.playing = false;
   video.pause();
@@ -1613,6 +1640,21 @@ function applyTrim(kind, seconds) {
   renderFields();
 }
 
+/** Moves an area along the timeline, keeping its length exactly. */
+function moveAreaTo(drag, t) {
+  const target = state.areas[drag.index];
+  if (!target) return;
+  const length = drag.startOut - drag.startIn;
+  const total = duration();
+  // The grab point stays under the cursor, and the area cannot leave the video.
+  const wanted = drag.startIn + (t - drag.grabTime);
+  const from = Math.min(Math.max(wanted, 0), Math.max(0, total - length));
+  target.trimIn = snapToFrame(from);
+  target.trimOut = target.trimIn + length;
+  renderTimeline();
+  renderFields();
+}
+
 /** Index of the area that contains `t`, preferring the active one when ranges overlap. */
 function areaAt(t) {
   const current = state.areas[state.active];
@@ -1668,17 +1710,41 @@ function onTimelinePointerDown(event) {
     }
   }
 
-  // 3. Shift+drag creates another area over the dragged range.
+  // 3. Shift+drag inside an area moves it in time; outside every area it creates a new one.
   if (event.button === 0 && event.shiftKey) {
+    const hit = areaAt(t);
+    if (hit >= 0) {
+      activateArea(hit, false);
+      const target = state.areas[hit];
+      state.drag = {
+        kind: 'areaMove',
+        index: hit,
+        grabTime: t,
+        startIn: target.trimIn,
+        startOut: target.trimOut,
+      };
+      try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
+      beginEdit();
+      renderTimeline();
+      return;
+    }
     state.drag = { kind: 'areaDrag', startTime: t, endTime: t };
     try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
     renderTimeline();
     return;
   }
 
-  // 4. Middle click only moves the playhead, and plays from there on release.
+  // 4. Middle click only moves the playhead, and plays from there on release. Inside an area the
+  //    loop stays inside it; outside every area it plays freely from the click to the end of the
+  //    file, because there is no area to loop into.
   if (event.button === 1) {
-    state.drag = { kind: 'scrub', autoPlay: true };
+    const hit = areaAt(t);
+    if (hit >= 0) {
+      activateArea(hit, false);
+      state.drag = { kind: 'scrub', autoPlay: true, playTo: null };
+    } else {
+      state.drag = { kind: 'scrub', autoPlay: true, playTo: duration() };
+    }
     try { timeline.setPointerCapture(event.pointerId); } catch { /* synthetic event */ }
     requestSeek(t);
     return;
@@ -1713,6 +1779,10 @@ function onTimelinePointerMove(event) {
   if (!drag || drag.kind === 'crop' || drag.kind === 'areaDraw' || drag.kind === 'viewPan') return;
   const t = snapToFrame(timelineTimeAt(event.clientX));
 
+  if (drag.kind === 'areaMove') {
+    moveAreaTo(drag, t);
+    return;
+  }
   if (drag.kind === 'areaDrag') {
     drag.endTime = t;
     renderTimeline();
@@ -1753,6 +1823,16 @@ function onTimelinePointerUp(event) {
     return;
   }
 
+  if (drag.kind === 'areaMove') {
+    endEdit();
+    renderAll();
+    const moved = state.areas[drag.index];
+    setStatus(
+      `Área ${drag.index + 1} movida para ${formatTime(moved.trimIn)}–${formatTime(moved.trimOut)}.`,
+    );
+    return;
+  }
+
   endEdit();
   renderFields();
 
@@ -1764,7 +1844,7 @@ function onTimelinePointerUp(event) {
   } else if (drag.autoPlay && drag.kind === 'trimOut') {
     startPlayback(Math.max(state.trimIn, state.trimOut - 2));
   } else if (drag.autoPlay && drag.kind === 'scrub') {
-    startPlayback(state.playhead);
+    startPlayback(state.playhead, true, drag.playTo ?? null);
   } else {
     renderAll();
   }
@@ -2243,8 +2323,13 @@ async function wire() {
     renderTimeline();
   });
   // Reaching the end of the file is the same as reaching the end marker: loop, never stop.
+  // Free playback has no area to loop into, so it stops there.
   video.addEventListener('ended', () => {
     if (!state.playing) return;
+    if (state.playTo !== null) {
+      stopPlayback();
+      return;
+    }
     video.currentTime = state.trimIn;
     state.playhead = state.trimIn;
     video.play().catch(() => {});
@@ -2257,6 +2342,11 @@ async function wire() {
     // Ctrl held over the timeline means "this click deletes the area".
     if ((e.key === 'Control' || e.key === 'Meta') && !state.ctrlDown) {
       state.ctrlDown = true;
+      renderBands(timeToPx);
+    }
+    // Shift held over a band means "a drag here moves the area".
+    if (e.key === 'Shift' && !state.shiftDown) {
+      state.shiftDown = true;
       renderBands(timeToPx);
     }
 
@@ -2333,6 +2423,10 @@ async function wire() {
       state.ctrlDown = false;
       renderBands(timeToPx);
     }
+    if (e.key === 'Shift' && state.shiftDown) {
+      state.shiftDown = false;
+      renderBands(timeToPx);
+    }
     if ((e.key === 'Alt' || e.key === 'Shift') && state.drag && state.drag.kind === 'crop'
       && state.lastCropPointer) {
       updateCropDrag(state.lastCropPointer.x, state.lastCropPointer.y, e.shiftKey, e.altKey);
@@ -2341,8 +2435,9 @@ async function wire() {
 
   // A window that loses focus never delivers the keyup: drop the modifier state instead.
   window.addEventListener('blur', () => {
-    if (!state.ctrlDown) return;
+    if (!state.ctrlDown && !state.shiftDown) return;
     state.ctrlDown = false;
+    state.shiftDown = false;
     renderBands(timeToPx);
   });
 
@@ -2661,6 +2756,50 @@ async function runSelfTest(clip) {
       `playing=${state.playing} t=${video.currentTime.toFixed(2)}`);
     stopPlayback();
 
+    // Middle click outside every area plays freely from the click: no area to loop into.
+    state.areas = [areaA(), areaB()];
+    state.active = 0;
+    renderAll();
+    stopPlayback();
+    fire('pointerdown', 1, at(0.9));
+    fire('pointerup', 1, at(0.9));
+    await new Promise((r) => setTimeout(r, 300));
+    await check('middle click outside an area plays from the click',
+      state.playing && state.playTo === duration()
+        && Math.abs(video.currentTime - media.duration * 0.9) < 0.6,
+      `playing=${state.playing} playTo=${state.playTo} t=${video.currentTime.toFixed(2)}`);
+    stopPlayback();
+
+    // Middle click inside another area plays that area, not the active one.
+    state.active = 0;
+    renderAll();
+    fire('pointerdown', 1, at(0.7));
+    fire('pointerup', 1, at(0.7));
+    await new Promise((r) => setTimeout(r, 150));
+    await check('middle click inside an area loops in that area',
+      state.active === 1 && state.playTo === null && state.playing,
+      `active=${state.active + 1} playTo=${state.playTo} playing=${state.playing}`);
+    stopPlayback();
+
+    // Shift+drag on a band moves the area, keeping its length.
+    state.areas = [areaA(), areaB()];
+    state.active = 0;
+    renderAll();
+    stopPlayback();
+    const moveIn = state.areas[0].trimIn;
+    const moveLength = state.areas[0].trimOut - state.areas[0].trimIn;
+    fire('pointerdown', 0, at(0.3), { shiftKey: true });
+    fire('pointermove', 0, at(0.35), { shiftKey: true });
+    fire('pointerup', 0, at(0.35), { shiftKey: true });
+    await check('shift+drag moves the area and keeps its length',
+      state.areas[0].trimIn > moveIn + 0.1
+        && Math.abs((state.areas[0].trimOut - state.areas[0].trimIn) - moveLength) < 1e-6,
+      `in ${moveIn.toFixed(3)} -> ${state.areas[0].trimIn.toFixed(3)} len=${(state.areas[0].trimOut - state.areas[0].trimIn).toFixed(3)}`);
+    undo();
+    await check('moving an area is undoable',
+      Math.abs(state.areas[0].trimIn - moveIn) < 1e-6,
+      `in=${state.areas[0].trimIn.toFixed(3)} expected=${moveIn.toFixed(3)}`);
+
     // Each band carries its own length, milliseconds included.
     const bandLabel = bands.querySelector('.band-label');
     const expectedLength = state.areas[0].trimOut - state.areas[0].trimIn;
@@ -2708,6 +2847,16 @@ async function runSelfTest(clip) {
     await check('releasing ctrl clears the delete outline',
       !hoveredBand.classList.contains('deleting'), `class="${hoveredBand.className}"`);
 
+    // Shift over a band marks it as movable, with a grab cursor.
+    hover(0.3);
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }));
+    await check('shift+hover marks the band as movable',
+      bands.children[0].classList.contains('moving') && timeline.classList.contains('move-ready'),
+      `class="${bands.children[0].className}" timeline="${timeline.className}"`);
+    document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', bubbles: true }));
+    await check('releasing shift clears the move outline',
+      !bands.children[0].classList.contains('moving'), `class="${bands.children[0].className}"`);
+
     // A band too narrow for its label gets an instant tooltip instead.
     state.areas[1].trimIn = media.duration * 0.6;
     state.areas[1].trimOut = state.areas[1].trimIn + 0.02;
@@ -2721,9 +2870,10 @@ async function runSelfTest(clip) {
       `hidden=${bandTip.hidden}`);
 
     const areasBefore = state.areas.length;
-    fire('pointerdown', 0, at(0.3), { shiftKey: true });
-    fire('pointermove', 0, at(0.45), { shiftKey: true });
-    fire('pointerup', 0, at(0.45), { shiftKey: true });
+    // Outside every area, Shift+drag still creates one (inside, it moves the area).
+    fire('pointerdown', 0, at(0.45), { shiftKey: true });
+    fire('pointermove', 0, at(0.55), { shiftKey: true });
+    fire('pointerup', 0, at(0.55), { shiftKey: true });
     await check('shift+drag adds an area', state.areas.length === areasBefore + 1,
       `areas=${state.areas.length}`);
     await check('the new area becomes active', state.active === state.areas.length - 1,

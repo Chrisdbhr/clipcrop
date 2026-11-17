@@ -15,9 +15,9 @@ Open a clip, then work on the timeline and on the preview. The crop starts as th
 An area is a rectangle plus its own time range. Save renders **every area, in time order, joined into one file** — that is how several small moments become a single clip.
 
 - **Shift+drag on the picture** draws another area. It inherits the active area's time range.
-- **Shift+drag on the timeline** creates an area over the dragged range, with the active area's rectangle.
+- **Shift+drag on the timeline** creates an area over the dragged range, with the active area's rectangle. **Shift+drag on a band** moves that area instead, keeping its length; holding Shift over a band turns it solid with a dashed outline and the cursor becomes a grab hand.
 - **Ctrl+click** an area (on the picture or on the timeline) deletes it. Holding Ctrl over a band turns it transparent with a red outline first, so you see what the click would remove. The last area cannot be deleted.
-- Left click inside an area moves that area's start to the click; right click moves its end. Middle click only moves the playhead and starts playback where you release it.
+- Left click inside an area moves that area's start to the click; right click moves its end. Middle click only moves the playhead and starts playback where you release it — inside an area it loops in that area, outside every area it plays freely from the click to the end of the file.
 - Left click outside every area moves the nearest area's start to the click; right click does the same for its end.
 - `N` adds an area after the active one, `Tab` cycles, `1`–`9` jump straight to one, `Delete` removes the active one.
 

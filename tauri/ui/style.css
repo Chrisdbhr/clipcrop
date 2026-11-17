@@ -387,6 +387,16 @@ button.active { outline: 1px solid var(--accent); }
   border: 1px dashed var(--danger);
 }
 
+/* Shift over a band: this drag would move the area, so the band lifts off the track. */
+.band.moving {
+  background: rgb(var(--band));
+  border: 1px dashed #fff;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.18);
+}
+
+#timeline.move-ready { cursor: grab; }
+#timeline.moving { cursor: grabbing; }
+
 .band.deleting .band-label {
   color: var(--danger);
   text-shadow: none;
