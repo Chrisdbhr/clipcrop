@@ -62,13 +62,26 @@ jobs:
         with:
           workspaces: tauri
 
-      - name: Build
-        run: cargo build --release --manifest-path tauri/Cargo.toml
-
       - name: Next version
         id: version
         shell: pwsh
         run: ./.github/scripts/next-version.ps1
+
+      # The exe reports CARGO_PKG_VERSION in its settings dialog, and Windows reads the resource
+      # version from tauri.conf.json. Both are stamped here so a release never ships last
+      # release's number. The two files are committed after the release, by the same job that
+      # points the badge at the version.
+      - name: Stamp the version into the build
+        if: steps.version.outputs.bump != 'none' && steps.version.outputs.version != ''
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}".TrimStart('v')
+          (Get-Content tauri/Cargo.toml -Raw) -replace '(?m)^version = "[^"]+"', "version = `"$version`"" | Set-Content tauri/Cargo.toml -NoNewline
+          (Get-Content tauri/tauri.conf.json -Raw) -replace '"version": "[^"]+"', "`"version`": `"$version`"" | Set-Content tauri/tauri.conf.json -NoNewline
+          Select-String -Path tauri/Cargo.toml,tauri/tauri.conf.json -Pattern $version
+
+      - name: Build
+        run: cargo build --release --manifest-path tauri/Cargo.toml
 
       - name: Release notes
         if: steps.version.outputs.bump != 'none' && steps.version.outputs.version != ''
@@ -102,20 +115,21 @@ jobs:
             --notes-file notes.md `
             --latest
 
-      - name: Point the download badge at this version
+      - name: Stamp the version and the badge
         if: steps.version.outputs.bump != 'none' && steps.version.outputs.version != ''
         shell: pwsh
         run: |
           $version = "${{ steps.version.outputs.version }}"
           $readme = Get-Content README.md -Raw
           $updated = $readme -replace 'baixar-v[0-9]+\.[0-9]+\.[0-9]+', "baixar-$version"
-          if ($updated -eq $readme) {
-            Write-Host "badge already at $version"
-            exit 0
-          }
           Set-Content -Path README.md -Value $updated -NoNewline
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md
-          git commit -m "Point the download badge at $version"
+          git add README.md tauri/Cargo.toml tauri/tauri.conf.json tauri/Cargo.lock
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "already at $version"
+            exit 0
+          }
+          git commit -m "Stamp $version"
           git push origin HEAD:main
