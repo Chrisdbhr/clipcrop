@@ -10,6 +10,16 @@ use clipcrop_tauri::{run, selftest, write_icon};
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    // Every mode does this, including the headless ones: that is how a freshly built release takes
+    // over "Editar com ClipCrop" without opening a window or reinstalling.
+    match clipcrop_tauri::repair_shell() {
+        Ok(Some(previous)) => {
+            eprintln!("Editar com ClipCrop now launches this build (was {previous})");
+        }
+        Ok(None) => {}
+        Err(err) => eprintln!("could not repoint the Explorer entry: {err}"),
+    }
+
     if args.iter().any(|a| a == "--write-icon") {
         let path = args
             .iter()

@@ -15,6 +15,17 @@ use clipcrop_core::job;
 
 pub use commands::{AppState, set_shell, shell_installed};
 
+/// Keeps the Explorer verb pointing at the executable that is running now.
+///
+/// The registry stores the path that existed when the verb was installed, so a newer build — a
+/// downloaded release or a fresh local build — would otherwise leave "Editar com ClipCrop"
+/// launching the old copy. Never installs the verb: with nothing registered this is a no-op.
+/// Returns the path that was replaced, if any.
+pub fn repair_shell() -> Result<Option<String>, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    clipcrop_core::shell::repair(&exe.to_string_lossy(), clipcrop_core::shell::DEFAULT_ROOT)
+}
+
 /// Builds and runs the app. `uitest` keeps the window hidden and drives the frontend self-check.
 pub fn run(uitest: bool, startup: Option<String>) -> Result<(), String> {
     // A hidden self-check must never hang the caller: fail loudly after two minutes.

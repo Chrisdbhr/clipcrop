@@ -11,6 +11,9 @@ pub const PROG_ID: &str = "ClipCrop.Video";
 /// Friendly name shown in the Windows "Open with" list.
 pub const APP_NAME: &str = "ClipCrop";
 
+/// Menu text used when the registry does not already carry one.
+pub const MENU_TEXT: &str = "Editar com ClipCrop";
+
 /// Per-user class root.
 pub const DEFAULT_ROOT: &str = r"Software\Classes";
 
@@ -164,6 +167,56 @@ pub fn is_installed(root: &str) -> bool {
 /// Command currently registered for the perceived video type, or None.
 pub fn registered_command(root: &str) -> Option<String> {
     registered_command_in(&base(PERCEIVED_TYPE), root)
+}
+
+/// Executable the registered command launches, parsed out of `"<exe>" "%1"`.
+pub fn registered_exe(root: &str) -> Option<String> {
+    registered_command(root).and_then(|command| command_exe(&command))
+}
+
+fn command_exe(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let path = &rest[..end];
+        return (!path.is_empty()).then(|| path.to_string());
+    }
+    // An unquoted command ends at the first space, which is the file argument.
+    let path = trimmed.split(' ').next().unwrap_or("");
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+fn same_exe(a: &str, b: &str) -> bool {
+    let trim = |s: &str| s.trim_end_matches(['\\', '/']).to_string();
+    trim(a).eq_ignore_ascii_case(&trim(b))
+}
+
+/// Repoints an installed verb at `exe`, keeping the menu text it already has.
+///
+/// Windows stores the exe path that existed at install time, so a newer build — a downloaded
+/// release or a fresh local build — would leave Explorer launching the old copy. Every start
+/// calls this. It never installs the verb: with nothing registered it is a no-op, and the
+/// settings checkbox stays the only way to turn the entry on.
+///
+/// Returns the path that was replaced, or `None` when the verb already pointed at `exe`.
+pub fn repair(exe: &str, root: &str) -> Result<Option<String>, String> {
+    let Some(registered) = registered_exe(root) else {
+        return Ok(None);
+    };
+    let full = std::path::absolute(exe).map_err(|e| e.to_string())?;
+    let full_text = full.to_string_lossy().into_owned();
+    if same_exe(&registered, &full_text) {
+        return Ok(None);
+    }
+
+    let menu_text = CURRENT_USER
+        .open(format!(r"{root}\{}", base(PERCEIVED_TYPE)))
+        .ok()
+        .and_then(|key| key.get_string("").ok())
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| MENU_TEXT.to_string());
+    install(&full_text, &menu_text, root)?;
+    Ok(Some(registered))
 }
 
 fn registered_command_in(target: &str, root: &str) -> Option<String> {
@@ -370,5 +423,60 @@ mod tests {
         let ghost = t.dir.join("does-not-exist.exe");
         assert!(install(&ghost.to_string_lossy(), "x", &t.root).is_err());
         assert!(!is_installed(&t.root));
+    }
+
+    #[test]
+    fn registered_exe_reads_the_path_out_of_the_command() {
+        assert_eq!(
+            command_exe(r#""C:\Program Files\ClipCrop\ClipCrop.exe" "%1""#).as_deref(),
+            Some(r"C:\Program Files\ClipCrop\ClipCrop.exe")
+        );
+        assert_eq!(
+            command_exe(r#"C:\ClipCrop.exe "%1""#).as_deref(),
+            Some(r"C:\ClipCrop.exe")
+        );
+        assert_eq!(command_exe(""), None);
+    }
+
+    #[test]
+    fn repair_repoints_every_target_at_the_newer_build() {
+        let t = TempRoot::new();
+        install(&t.exe, "Editar com ClipCrop", &t.root).expect("installed");
+
+        let newer = t.dir.join("ClipCrop 1.1.1.exe");
+        std::fs::write(&newer, b"").unwrap();
+        let newer_text = newer.to_string_lossy().into_owned();
+
+        let previous = repair(&newer_text, &t.root).expect("repaired");
+        assert_eq!(previous.as_deref(), Some(t.exe.as_str()));
+        assert_eq!(
+            registered_command(&t.root).as_deref(),
+            Some(build_command(&newer_text).as_str())
+        );
+
+        // The extension targets follow too, and the menu text survives the rewrite.
+        let verb = CURRENT_USER
+            .open(format!(r"{}\{}", t.root, base(EXTENSIONS[0])))
+            .expect("verb key");
+        assert_eq!(verb.get_string("").unwrap(), "Editar com ClipCrop");
+        let cmd = CURRENT_USER
+            .open(format!(r"{}\{}\command", t.root, base(EXTENSIONS[0])))
+            .expect("command key");
+        assert_eq!(cmd.get_string("").unwrap(), build_command(&newer_text));
+
+        // Running the same build again changes nothing.
+        assert_eq!(repair(&newer_text, &t.root).expect("second repair"), None);
+    }
+
+    #[test]
+    fn repair_does_nothing_when_the_verb_is_not_installed() {
+        let t = TempRoot::new();
+        assert_eq!(repair(&t.exe, &t.root).expect("no-op"), None);
+        assert!(!is_installed(&t.root));
+        assert!(
+            CURRENT_USER
+                .open(format!(r"{}\{}", t.root, PROG_ID))
+                .is_err()
+        );
     }
 }

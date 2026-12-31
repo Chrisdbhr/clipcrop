@@ -64,7 +64,7 @@ Save writes `<name>_clip.mp4` beside the source and never overwrites. The GIF bu
 
 The hint line at the bottom follows the pointer: crop shortcuts over the picture, timeline shortcuts over the timeline.
 
-The gear button at the right end of the toolbar opens the settings: the Windows context-menu entry (“Editar com ClipCrop”), plus the version, the encoder and the log path.
+The gear button at the right end of the toolbar opens the settings: the Windows context-menu entry (“Editar com ClipCrop”), plus the version, the encoder and the log path. The menu entry points at the build that is running: start a newer ClipCrop and Explorer launches that copy from then on, so a downloaded release takes over without touching the settings again.
 
 ## Opening
 
