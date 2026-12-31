@@ -4,8 +4,8 @@
 
 pub mod commands;
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use clipcrop_core::crop_math as cm;
 use clipcrop_core::export_job::{self, ExportRequest, OutputFormat, SubtitleMode};
@@ -66,10 +66,8 @@ pub fn run(uitest: bool, startup: Option<String>) -> Result<(), String> {
 
             // `initialization_script` runs before any page script, so the frontend can read these.
             if let Some(clip) = startup.clone() {
-                builder = builder.initialization_script(format!(
-                    "window.__STARTUP__ = {};",
-                    json_string(&clip)
-                ));
+                builder = builder
+                    .initialization_script(format!("window.__STARTUP__ = {};", json_string(&clip)));
             }
             if uitest {
                 builder = builder.initialization_script("window.__UITEST__ = true;");
@@ -168,6 +166,8 @@ pub fn selftest(clip: Option<String>) -> i32 {
                     subtitle_language: String::new(),
                     primary_audio: None,
                     segments: Vec::new(),
+                    background: Default::default(),
+                    overlay: None,
                 };
                 let out = dir.join("selftest_clip.mp4");
                 let args = export_job::build_args(&request, &out.to_string_lossy());

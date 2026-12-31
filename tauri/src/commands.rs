@@ -3,8 +3,8 @@
 //! The frontend owns the UI (video element, crop overlay, timeline, inputs); Rust owns ffmpeg.
 //! All media work goes through `clipcrop-core`, the same crate the GPUI build uses.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use clipcrop_core::crop_math::{self as cm, RectI, SizeI};
 use clipcrop_core::export_job::{self, ExportRequest, OutputFormat, SubtitleMode};
@@ -224,11 +224,24 @@ pub fn transcribe(
 
     let mut cmd = std::process::Command::new(&tools.ffmpeg);
     cmd.args([
-        "-y", "-hide_banner", "-v", "error", "-nostdin",
-        "-ss", &format!("{start:.3}"),
-        "-to", &format!("{end:.3}"),
-        "-i", &path,
-        "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+        "-y",
+        "-hide_banner",
+        "-v",
+        "error",
+        "-nostdin",
+        "-ss",
+        &format!("{start:.3}"),
+        "-to",
+        &format!("{end:.3}"),
+        "-i",
+        &path,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
         &wav.to_string_lossy(),
     ])
     .stdout(std::process::Stdio::null())
@@ -249,7 +262,10 @@ pub fn transcribe(
         return Err(format!("extração do áudio falhou: {detail}"));
     }
 
-    log::info!("transcribing {path} [{start:.3}, {end:.3}] with {}", setup.model);
+    log::info!(
+        "transcribing {path} [{start:.3}, {end:.3}] with {}",
+        setup.model
+    );
     let transcript = whisper::transcribe(&setup, &wav, false);
     let _ = std::fs::remove_dir_all(&dir);
     let transcript = match transcript {
@@ -366,7 +382,11 @@ pub fn load_project(source: String) -> Result<Option<String>, String> {
     let path = project::path_for(std::path::Path::new(&source));
     let text = project::load(std::path::Path::new(&source))?;
     match &text {
-        Some(text) => log::info!("project loaded <- {} ({} bytes)", path.display(), text.len()),
+        Some(text) => log::info!(
+            "project loaded <- {} ({} bytes)",
+            path.display(),
+            text.len()
+        ),
         None => log::info!("project missing: {}", path.display()),
     }
     Ok(text)
@@ -442,9 +462,11 @@ pub struct PreviewSource {
 
 /// Deletes preview files older than a week, so the temp folder cannot grow forever.
 fn clean_old_previews(dir: &std::path::Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let Some(cutoff) = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(7 * 24 * 3600))
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let Some(cutoff) =
+        std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(7 * 24 * 3600))
     else {
         return;
     };
@@ -627,6 +649,12 @@ pub struct ExportPayload {
     /// Areas to concatenate, in output order. One or none keeps the single-selection path.
     #[serde(default)]
     pub segments: Vec<SegmentPayload>,
+    /// Region copied over the composition, in display pixels (source) and canvas pixels (dest).
+    #[serde(default)]
+    pub overlay: Option<export_job::OverlaySpec>,
+    /// "black" (default) or "blur": what fills the margin when the crop leaves the picture.
+    #[serde(default)]
+    pub background: Option<String>,
 }
 
 /// One area of a multi-area export.
@@ -721,6 +749,11 @@ pub fn start_export(
         subtitle_language: payload.subtitle_language.clone().unwrap_or_default(),
         primary_audio: payload.primary_audio,
         segments,
+        background: match payload.background.as_deref() {
+            Some("blur") => export_job::BackgroundMode::Blur,
+            _ => export_job::BackgroundMode::Black,
+        },
+        overlay: payload.overlay,
     };
 
     log::info!(
@@ -778,7 +811,12 @@ pub fn start_export(
                     },
                 );
             };
-            ffmpeg::run_export(&tools.ffmpeg, &args, Arc::clone(&cancel_for_thread), &mut on_progress)
+            ffmpeg::run_export(
+                &tools.ffmpeg,
+                &args,
+                Arc::clone(&cancel_for_thread),
+                &mut on_progress,
+            )
         };
 
         let mut used_cpu = request.force_x264;
@@ -883,11 +921,7 @@ pub fn report(state: State<'_, AppState>, msg: String) {
 /// Ends a `--uitest` run: prints what the webview reported and exits.
 #[tauri::command]
 pub fn uitest_done(app: AppHandle, state: State<'_, AppState>, failed: bool) {
-    let reports = state
-        .reports
-        .lock()
-        .map(|r| r.clone())
-        .unwrap_or_default();
+    let reports = state.reports.lock().map(|r| r.clone()).unwrap_or_default();
 
     println!("ClipCrop (Tauri) uitest");
     for line in &reports {

@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use clipcrop_core::crop_math::{self as cm, SizeI};
 use clipcrop_core::export_job::{self, ExportRequest, OutputFormat, SubtitleMode};
@@ -44,17 +44,50 @@ fn multi_audio_clip(ffmpeg: &Path, dir: &Path) -> PathBuf {
     run(
         ffmpeg,
         &[
-            "-y", "-hide_banner", "-v", "error",
-            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=3",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
-            "-f", "lavfi", "-i", "sine=frequency=660:duration=3",
-            "-f", "lavfi", "-i", "sine=frequency=880:duration=3",
-            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:a",
-            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "96k",
-            "-metadata:s:a:0", "language=eng",
-            "-metadata:s:a:1", "language=por",
-            "-metadata:s:a:2", "language=jpn",
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=30:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=3",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-map",
+            "3:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:1",
+            "language=por",
+            "-metadata:s:a:2",
+            "language=jpn",
             path.to_str().unwrap(),
         ],
     );
@@ -110,13 +143,19 @@ fn mp4_export_keeps_every_audio_track_and_language() {
         subtitle_language: String::new(),
         primary_audio: None,
         segments: Vec::new(),
+        background: Default::default(),
+        overlay: None,
     };
 
     let out = export(&tools, &request);
     let exported = ffprobe::probe(&tools.ffprobe, &out.to_string_lossy()).expect("probe out");
 
     assert_eq!(exported.video_codec, "h264", "MP4 must be H.264");
-    assert_eq!(exported.audio_streams.len(), 3, "no audio track may be dropped");
+    assert_eq!(
+        exported.audio_streams.len(),
+        3,
+        "no audio track may be dropped"
+    );
     assert!(
         exported.audio_streams.iter().all(|s| s.codec == "aac"),
         "every track must be AAC for MP4 compatibility: {:?}",
@@ -127,10 +166,18 @@ fn mp4_export_keeps_every_audio_track_and_language() {
         .iter()
         .map(|s| s.language.clone().unwrap_or_default())
         .collect();
-    assert_eq!(out_languages, vec!["eng", "por", "jpn"], "languages must survive");
+    assert_eq!(
+        out_languages,
+        vec!["eng", "por", "jpn"],
+        "languages must survive"
+    );
 
     // The MP4 must be seekable up front (faststart) and playable in one piece.
-    assert!(exported.duration > 0.8 && exported.duration < 1.3, "{}", exported.duration);
+    assert!(
+        exported.duration > 0.8 && exported.duration < 1.3,
+        "{}",
+        exported.duration
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -145,11 +192,28 @@ fn mp4_export_reencodes_non_aac_audio_instead_of_failing() {
     run(
         &tools.ffmpeg,
         &[
-            "-y", "-hide_banner", "-v", "error",
-            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=2",
-            "-f", "lavfi", "-i", "sine=frequency=500:duration=2",
-            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            "-c:a", "ac3", "-b:a", "192k",
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=500:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "ac3",
+            "-b:a",
+            "192k",
             source.to_str().unwrap(),
         ],
     );
@@ -176,13 +240,18 @@ fn mp4_export_reencodes_non_aac_audio_instead_of_failing() {
         subtitle_language: String::new(),
         primary_audio: None,
         segments: Vec::new(),
+        background: Default::default(),
+        overlay: None,
     };
 
     let out = export(&tools, &request);
     let exported = ffprobe::probe(&tools.ffprobe, &out.to_string_lossy()).expect("probe out");
 
     assert_eq!(exported.audio_streams.len(), 1, "the track must survive");
-    assert_eq!(exported.audio_streams[0].codec, "aac", "AC3 must be re-encoded");
+    assert_eq!(
+        exported.audio_streams[0].codec, "aac",
+        "AC3 must be re-encoded"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -212,6 +281,8 @@ fn gif_export_is_a_valid_animation_without_audio() {
         subtitle_language: String::new(),
         primary_audio: None,
         segments: Vec::new(),
+        background: Default::default(),
+        overlay: None,
     };
 
     let out = export(&tools, &request);
@@ -238,9 +309,20 @@ fn gif_export_never_upscales_a_small_crop() {
     run(
         &tools.ffmpeg,
         &[
-            "-y", "-hide_banner", "-v", "error",
-            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=1",
-            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
             source.to_str().unwrap(),
         ],
     );
@@ -263,11 +345,17 @@ fn gif_export_never_upscales_a_small_crop() {
         subtitle_language: String::new(),
         primary_audio: None,
         segments: Vec::new(),
+        background: Default::default(),
+        overlay: None,
     };
 
     let out = export(&tools, &request);
     let exported = ffprobe::probe(&tools.ffprobe, &out.to_string_lossy()).expect("probe gif");
-    assert_eq!(exported.display_width(), 320, "must not upscale to the 480 cap");
+    assert_eq!(
+        exported.display_width(),
+        320,
+        "must not upscale to the 480 cap"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }

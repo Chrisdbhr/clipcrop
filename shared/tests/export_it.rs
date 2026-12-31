@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use clipcrop_core::crop_math::{RectI, SizeI};
-use clipcrop_core::export_job::{self, ExportRequest, SubtitleMode};
+use clipcrop_core::export_job::{self, BackgroundMode, ExportRequest, OverlaySpec, SubtitleMode};
 use clipcrop_core::ffmpeg::{self, Tools};
 use clipcrop_core::ffprobe;
 
@@ -103,7 +103,11 @@ fn export(tools: &Tools, source: &Path, force_x264: bool, has_audio: bool) -> Pa
         display_size: SizeI::new(1920, 1080),
         output_size: SizeI::new(1280, 720),
         rotation: 0,
-        audio_streams: if has_audio { vec![test_audio()] } else { Vec::new() },
+        audio_streams: if has_audio {
+            vec![test_audio()]
+        } else {
+            Vec::new()
+        },
         format: clipcrop_core::export_job::OutputFormat::Mp4,
         gif_fps: clipcrop_core::export_job::GIF_FPS,
         gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
@@ -112,6 +116,8 @@ fn export(tools: &Tools, source: &Path, force_x264: bool, has_audio: bool) -> Pa
         subtitle_language: String::new(),
         primary_audio: None,
         segments: Vec::new(),
+        background: Default::default(),
+        overlay: None,
         force_x264,
     };
 
@@ -228,6 +234,8 @@ fn cancel_leaves_no_output_and_no_part_file() {
         subtitle_language: String::new(),
         primary_audio: None,
         segments: Vec::new(),
+        background: Default::default(),
+        overlay: None,
         force_x264: true,
     };
 
@@ -335,6 +343,8 @@ fn rotation_picks_the_quadrant_the_preview_shows() {
         subtitle_language: String::new(),
         primary_audio: None,
         segments: Vec::new(),
+        background: Default::default(),
+        overlay: None,
         force_x264: true,
     };
     let destination = export_job::next_free_destination(&rotated).expect("destination");
@@ -372,15 +382,42 @@ fn concatenated_areas_join_into_one_clip_with_the_primary_audio_first() {
     run(
         &tools.ffmpeg,
         &[
-            "-y", "-hide_banner", "-v", "error",
-            "-f", "lavfi", "-i", "color=c=0x2E6DB4:s=640x360:r=25:d=6",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
-            "-f", "lavfi", "-i", "sine=frequency=880:duration=6",
-            "-map", "0:v", "-map", "1:a", "-map", "2:a",
-            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "96k",
-            "-metadata:s:a:0", "language=eng",
-            "-metadata:s:a:1", "language=por",
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x2E6DB4:s=640x360:r=25:d=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=6",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:1",
+            "language=por",
             source.to_str().unwrap(),
         ],
     );
@@ -422,6 +459,8 @@ fn concatenated_areas_join_into_one_clip_with_the_primary_audio_first() {
             export_job::Segment::new(0.5, 1.5, RectI::new(0, 0, 320, 360)),
             export_job::Segment::new(3.0, 4.5, RectI::new(320, 0, 320, 360)),
         ],
+        background: Default::default(),
+        overlay: None,
         force_x264: true,
     };
     request.output_size = SizeI::new(320, 360);
@@ -446,13 +485,21 @@ fn concatenated_areas_join_into_one_clip_with_the_primary_audio_first() {
         "segments must be joined, got {} s",
         info.duration
     );
-    assert_eq!(info.audio_streams.len(), 2, "both tracks survive the concat");
+    assert_eq!(
+        info.audio_streams.len(),
+        2,
+        "both tracks survive the concat"
+    );
 
     // Track order and disposition come straight from ffprobe.
     let mut cmd = std::process::Command::new(&tools.ffprobe);
     cmd.args([
-        "-v", "error", "-of", "json",
-        "-show_entries", "stream=codec_type:stream_tags=language:stream_disposition=default",
+        "-v",
+        "error",
+        "-of",
+        "json",
+        "-show_entries",
+        "stream=codec_type:stream_tags=language:stream_disposition=default",
         destination.to_str().unwrap(),
     ]);
     let raw = cmd.output().expect("ffprobe ran");
@@ -466,7 +513,10 @@ fn concatenated_areas_join_into_one_clip_with_the_primary_audio_first() {
         .collect();
 
     assert_eq!(audio.len(), 2, "{text}");
-    assert_eq!(audio[0]["tags"]["language"], "por", "primary must be first: {text}");
+    assert_eq!(
+        audio[0]["tags"]["language"], "por",
+        "primary must be first: {text}"
+    );
     assert_eq!(audio[1]["tags"]["language"], "eng", "{text}");
     assert_eq!(audio[0]["disposition"]["default"], 1, "{text}");
     assert_eq!(audio[1]["disposition"]["default"], 0, "{text}");
@@ -521,6 +571,8 @@ fn odd_geometry_and_unicode_paths_still_export() {
         subtitle_language: String::new(),
         primary_audio: None,
         segments: Vec::new(),
+        background: Default::default(),
+        overlay: None,
         force_x264: true,
     };
 
@@ -545,6 +597,150 @@ fn odd_geometry_and_unicode_paths_still_export() {
             .unwrap()
             .to_string_lossy()
             .ends_with("_clip.mp4")
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const RED: (u8, u8, u8) = (200, 40, 40);
+const BLUE: (u8, u8, u8) = (46, 109, 180);
+
+/// Left half red, right half blue: the overlay can be told apart from the picture.
+fn two_tone_clip(ffmpeg: &Path, dir: &Path) -> PathBuf {
+    let path = dir.join("two-tone.mp4");
+    run(
+        ffmpeg,
+        &[
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xC82828:s=320x360:r=30:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x2E6DB4:s=320x360:r=30:d=2",
+            "-filter_complex",
+            "[0:v][1:v]hstack=inputs=2[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-t",
+            "2",
+            path.to_str().unwrap(),
+        ],
+    );
+    path
+}
+
+fn composed_request(source: &Path) -> ExportRequest {
+    ExportRequest {
+        source: source.to_string_lossy().into_owned(),
+        start_seconds: 0.0,
+        end_seconds: 1.0,
+        // 9:16 wide, taller than the 16:9 picture: the bottom is empty canvas.
+        crop: RectI::new(0, 0, 360, 640),
+        display_size: SizeI::new(640, 360),
+        output_size: SizeI::new(360, 640),
+        rotation: 0,
+        audio_streams: Vec::new(),
+        format: clipcrop_core::export_job::OutputFormat::Mp4,
+        gif_fps: clipcrop_core::export_job::GIF_FPS,
+        gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_file: None,
+        subtitle_language: String::new(),
+        primary_audio: None,
+        segments: Vec::new(),
+        background: BackgroundMode::Black,
+        overlay: None,
+        force_x264: true,
+    }
+}
+
+fn run_request(tools: &Tools, request: &ExportRequest) -> PathBuf {
+    let destination =
+        export_job::next_free_destination(Path::new(&request.source)).expect("destination");
+    let part = export_job::part_path(&destination);
+    let args = export_job::build_args(request, &part.to_string_lossy());
+    let outcome = ffmpeg::run_export(
+        &tools.ffmpeg,
+        &args,
+        Arc::new(AtomicBool::new(false)),
+        &mut |_| {},
+    )
+    .expect("export ran");
+    assert!(outcome.success, "ffmpeg failed: {}", outcome.stderr_tail);
+    std::fs::rename(&part, &destination).expect("rename");
+    destination
+}
+
+fn assert_close(colour: (u8, u8, u8), expected: (u8, u8, u8), where_: &str) {
+    let close = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 30;
+    assert!(
+        close(colour.0, expected.0) && close(colour.1, expected.1) && close(colour.2, expected.2),
+        "{where_}: expected ~{expected:?}, got {colour:?}"
+    );
+}
+
+#[test]
+fn out_of_frame_canvas_is_black_and_the_overlay_lands_on_it() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("overlay");
+    let source = two_tone_clip(&tools.ffmpeg, &dir);
+
+    let mut request = composed_request(&source);
+    request.overlay = Some(OverlaySpec {
+        source: RectI::new(20, 20, 160, 160),
+        dest: RectI::new(80, 440, 160, 160),
+    });
+
+    let out = run_request(&tools, &request);
+    let info = ffprobe::probe(&tools.ffprobe, &out.to_string_lossy()).expect("probe");
+    assert_eq!((info.display_width(), info.display_height()), (360, 640));
+
+    let png = ffmpeg::grab_frame(&tools.ffmpeg, &out.to_string_lossy(), 0.5).expect("frame");
+    let (w, _, buffer) = decode_png(&png);
+
+    // The visible strip keeps the source: red on the left, blue at the far right.
+    assert_close(pixel(w, &buffer, 10, 10), RED, "top-left content");
+    assert_close(pixel(w, &buffer, 340, 300), BLUE, "top-right content");
+    // Nothing under the picture: black.
+    assert_close(pixel(w, &buffer, 10, 600), (0, 0, 0), "bottom padding");
+    // The copied facecam sits in the empty area, not under the picture.
+    assert_close(pixel(w, &buffer, 120, 500), RED, "overlay copy");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn blurred_background_replaces_the_black_margin() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("blur");
+    let source = two_tone_clip(&tools.ffmpeg, &dir);
+
+    let mut request = composed_request(&source);
+    request.background = BackgroundMode::Blur;
+
+    let out = run_request(&tools, &request);
+    let png = ffmpeg::grab_frame(&tools.ffmpeg, &out.to_string_lossy(), 0.5).expect("frame");
+    let (w, _, buffer) = decode_png(&png);
+
+    assert_close(pixel(w, &buffer, 10, 10), RED, "top-left content");
+    let fill = pixel(w, &buffer, 10, 600);
+    assert!(
+        fill.0 > 60 && fill.0 > fill.2 + 20,
+        "margin should be the blurred red picture, not black: {fill:?}"
     );
 
     std::fs::remove_dir_all(&dir).ok();

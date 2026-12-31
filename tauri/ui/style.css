@@ -90,11 +90,34 @@ button.active { outline: 1px solid var(--accent); }
 
 #video {
   position: absolute;
-  inset: 0;
+  z-index: 1;
+  left: 0;
+  top: 0;
   width: 100%;
   height: 100%;
-  object-fit: contain;
-  background: #141414;
+  /* The element box is set by fittedRect() so it tracks the crop that leaves the picture; the
+     video aspect always matches the box, so fill never distorts. The 100% above is only the
+     pre-media default. */
+  object-fit: fill;
+  background: transparent;
+}
+
+/* Blur fill when the crop leaves the picture: the same video scaled to cover the canvas, blurred
+   and darkened. It sits under #video, so only the uncovered margin is ever seen. */
+#videoBlur {
+  position: absolute;
+  z-index: 0;
+  object-fit: cover;
+  filter: blur(22px) brightness(0.55) saturate(0.9);
+  pointer-events: none;
+}
+
+/* Black variant of the same margin fill. */
+#canvasFill {
+  position: absolute;
+  z-index: 0;
+  background: #000;
+  pointer-events: none;
 }
 
 #hint {
@@ -110,6 +133,7 @@ button.active { outline: 1px solid var(--accent); }
 /* The crop rectangle dims everything outside itself with a huge shadow. */
 #cropbox {
   position: absolute;
+  z-index: 3;
   border: 1px solid #f0f0f0;
   box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);
   cursor: move;
@@ -119,6 +143,7 @@ button.active { outline: 1px solid var(--accent); }
 /* Other areas: outline only, so the active one keeps the dimming and the handles. */
 #ghosts {
   position: absolute;
+  z-index: 2;
   inset: 0;
   pointer-events: none;
 }
@@ -152,10 +177,53 @@ button.active { outline: 1px solid var(--accent); }
 /* Rectangle being drawn with Shift+drag, before it becomes an area. */
 #newArea {
   position: absolute;
+  z-index: 2;
   border: 1px solid var(--accent);
   background: rgba(79, 155, 224, 0.18);
   pointer-events: none;
 }
+
+/* Live copy of the overlay source, drawn from the current video frame. It shows exactly what the
+   export will composite at the amber destination box. */
+#overlayPreview {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+}
+
+/* The overlay destination and source outlines sit above the crop box. */
+.overlay-box {
+  position: absolute;
+  z-index: 4;
+  border: 2px dashed #4fd0e0;
+  background: rgba(79, 208, 224, 0.08);
+  cursor: move;
+  touch-action: none;
+}
+
+.overlay-box.dest {
+  border-style: solid;
+  border-color: #e0b34f;
+  background: rgba(224, 179, 79, 0.08);
+}
+
+.overlay-box .olabel {
+  position: absolute;
+  left: 0;
+  top: -18px;
+  padding: 0 4px;
+  background: rgba(0, 0, 0, 0.7);
+  color: #9fe8f2;
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.overlay-box.dest .olabel { color: #f0d08a; }
+
+.overlay-box .handle { background: #4fd0e0; }
+.overlay-box.dest .handle { background: #e0b34f; }
 
 /* Caption band: where the burned ASS will land. Above the crop box, so it is always grabbable. */
 #captionZone {
@@ -251,6 +319,7 @@ button.active { outline: 1px solid var(--accent); }
 /* Aspect-ratio guides: ghost rectangles for 16:9, 4:3, 1:1 and 9:16 while resizing. */
 #guides {
   position: absolute;
+  z-index: 3;
   inset: 0;
   pointer-events: none;
 }

@@ -25,6 +25,8 @@
     </div>
 
     <div id="stage" title="Área ativa: arraste as bordas para recortar">
+      <div id="canvasFill" hidden></div>
+      <video id="videoBlur" hidden muted playsinline preload="auto"></video>
       <video id="video" playsinline preload="auto"></video>
       <div id="ghosts" hidden></div>
       <div id="newArea" hidden></div>
@@ -38,6 +40,13 @@
         <div class="handle" data-h="sw"></div>
         <div class="handle" data-h="w"></div>
         <div id="cropLabel"></div>
+      </div>
+      <canvas id="overlayPreview" hidden></canvas>
+      <div id="overlaySrc" class="overlay-box" data-part="source" hidden>
+        <span class="olabel">overlay · origem</span>
+      </div>
+      <div id="overlayDst" class="overlay-box dest" data-part="dest" hidden>
+        <span class="olabel">overlay · destino</span>
       </div>
       <div id="guides" hidden>
         <div class="guide" data-r="16:9"></div>
@@ -70,6 +79,12 @@
       <span class="chip" id="lblOutput">—</span>
       <span class="chip muted" id="lblMedia">—</span>
       <span class="spacer"></span>
+      <label class="check" title="Copia uma região do vídeo (a facecam, por exemplo) para dentro do recorte. Ligue e arraste as caixas origem e destino.">
+        <input type="checkbox" id="chkOverlay"> Overlay
+      </label>
+      <label class="check" title="Quando o recorte sai da área do vídeo, preenche a margem com o próprio vídeo desfocado e escurecido, em vez de preto.">
+        <input type="checkbox" id="chkBlur"> Fundo desfocado
+      </label>
       <label id="audioWrap" hidden title="A primeira faixa é a que os players e as redes usam como padrão, e é a que toca no preview">
         Áudio
         <select id="primaryAudio"></select>

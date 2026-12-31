@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use clipcrop_core::crop_math::{self as cm, SizeI};
 use clipcrop_core::export_job::{self, ExportRequest, OutputFormat, SubtitleMode};
@@ -44,9 +44,20 @@ fn vertical_clip(ffmpeg: &Path, dir: &Path) -> PathBuf {
     run(
         ffmpeg,
         &[
-            "-y", "-hide_banner", "-v", "error",
-            "-f", "lavfi", "-i", "color=c=0x202020:s=1080x1920:r=30:d=2",
-            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x202020:s=1080x1920:r=30:d=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
             path.to_str().unwrap(),
         ],
     );
@@ -57,9 +68,21 @@ fn sample_transcript() -> Transcript {
     Transcript {
         language: "pt".into(),
         words: vec![
-            Word { start: 0.0, end: 0.4, text: "primeira".into() },
-            Word { start: 0.4, end: 0.8, text: "linha".into() },
-            Word { start: 0.8, end: 1.2, text: "aqui".into() },
+            Word {
+                start: 0.0,
+                end: 0.4,
+                text: "primeira".into(),
+            },
+            Word {
+                start: 0.4,
+                end: 0.8,
+                text: "linha".into(),
+            },
+            Word {
+                start: 0.8,
+                end: 1.2,
+                text: "aqui".into(),
+            },
         ],
     }
 }
@@ -84,18 +107,28 @@ fn export(tools: &Tools, request: &ExportRequest) -> PathBuf {
 fn frame_at(ffmpeg: &Path, source: &Path, seconds: f64) -> (usize, usize, Vec<u8>) {
     let mut cmd = std::process::Command::new(ffmpeg);
     cmd.args([
-        "-v", "error",
-        "-ss", &format!("{seconds:.3}"),
-        "-i", source.to_str().unwrap(),
-        "-frames:v", "1",
-        "-f", "image2pipe",
-        "-vcodec", "png",
+        "-v",
+        "error",
+        "-ss",
+        &format!("{seconds:.3}"),
+        "-i",
+        source.to_str().unwrap(),
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
         "-",
     ])
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let output = cmd.output().expect("ffmpeg ran");
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
     let decoder = png::Decoder::new(std::io::Cursor::new(output.stdout));
     let mut reader = decoder.read_info().expect("png header");
@@ -147,6 +180,8 @@ fn base_request(source: &Path, size: SizeI) -> ExportRequest {
         subtitle_language: String::new(),
         primary_audio: None,
         segments: Vec::new(),
+        background: Default::default(),
+        overlay: None,
     }
 }
 
@@ -157,7 +192,8 @@ fn embedded_subtitles_become_a_soft_track() {
     let source = vertical_clip(&tools.ffmpeg, &dir);
     let size = SizeI::new(1080, 1920);
 
-    let (srt, _ass) = whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
+    let (srt, _ass) =
+        whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
 
     let mut request = base_request(&source, size);
     request.subtitle_mode = SubtitleMode::Embed;
@@ -169,9 +205,12 @@ fn embedded_subtitles_become_a_soft_track() {
     // ffprobe must report a subtitle stream, and the video must still be there.
     let mut cmd = std::process::Command::new(&tools.ffprobe);
     cmd.args([
-        "-v", "error",
-        "-of", "json",
-        "-show_entries", "stream=codec_type,codec_name:stream_tags=language",
+        "-v",
+        "error",
+        "-of",
+        "json",
+        "-show_entries",
+        "stream=codec_type,codec_name:stream_tags=language",
         out.to_str().unwrap(),
     ]);
     let output = cmd.output().expect("ffprobe ran");
@@ -191,7 +230,8 @@ fn burned_captions_draw_white_pixels_in_the_tiktok_band() {
     let source = vertical_clip(&tools.ffmpeg, &dir);
     let size = SizeI::new(1080, 1920);
 
-    let (_srt, ass) = whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
+    let (_srt, ass) =
+        whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
 
     let mut request = base_request(&source, size);
     request.subtitle_mode = SubtitleMode::Burn;
@@ -207,7 +247,10 @@ fn burned_captions_draw_white_pixels_in_the_tiktok_band() {
     let band_top = (height as f64 * 0.55) as usize;
     let band_bottom = (height as f64 * 0.70) as usize;
     let bright = bright_in_band(width, &buffer, band_top, band_bottom);
-    assert!(bright > 500, "expected burned caption pixels, found {bright}");
+    assert!(
+        bright > 500,
+        "expected burned caption pixels, found {bright}"
+    );
 
     // And nothing outside the band: the caption must be positioned, not stretched.
     let outside = bright_in_band(width, &buffer, 0, band_top);
@@ -223,7 +266,8 @@ fn gif_burns_captions_too() {
     let source = vertical_clip(&tools.ffmpeg, &dir);
     let size = SizeI::new(1080, 1920);
 
-    let (_srt, ass) = whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
+    let (_srt, ass) =
+        whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
     let mut request = base_request(&source, size);
     request.format = OutputFormat::Gif;
     request.subtitle_mode = SubtitleMode::Burn;
@@ -240,7 +284,10 @@ fn gif_burns_captions_too() {
     let band_top = (height as f64 * 0.55) as usize;
     let band_bottom = (height as f64 * 0.70) as usize;
     let bright = bright_in_band(width, &buffer, band_top, band_bottom);
-    assert!(bright > 100, "expected burned caption pixels in the gif, found {bright}");
+    assert!(
+        bright > 100,
+        "expected burned caption pixels in the gif, found {bright}"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -281,7 +328,10 @@ fn concatenated_areas_burn_their_own_captions() {
         let band_top = (height as f64 * 0.55) as usize;
         let band_bottom = (height as f64 * 0.70) as usize;
         let bright = bright_in_band(width, &buffer, band_top, band_bottom);
-        assert!(bright > 500, "{label}: expected burned caption pixels, found {bright}");
+        assert!(
+            bright > 500,
+            "{label}: expected burned caption pixels, found {bright}"
+        );
         let outside = bright_in_band(width, &buffer, 0, band_top);
         assert_eq!(outside, 0, "{label}: caption leaked above the band");
     }
@@ -297,15 +347,27 @@ fn horizontal_clip_keeps_captions_in_the_lower_third() {
     run(
         &tools.ffmpeg,
         &[
-            "-y", "-hide_banner", "-v", "error",
-            "-f", "lavfi", "-i", "color=c=0x202020:s=1920x1080:r=30:d=2",
-            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x202020:s=1920x1080:r=30:d=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
             source.to_str().unwrap(),
         ],
     );
     let size = SizeI::new(1920, 1080);
 
-    let (_srt, ass) = whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
+    let (_srt, ass) =
+        whisper::write_subtitles(&sample_transcript(), &source, size, None).expect("subs");
     let mut request = base_request(&source, size);
     request.subtitle_mode = SubtitleMode::Burn;
     request.subtitle_file = Some(ass.to_string_lossy().into_owned());
@@ -316,7 +378,10 @@ fn horizontal_clip_keeps_captions_in_the_lower_third() {
 
     let band_top = (height as f64 * 0.82) as usize;
     let bright = bright_in_band(width, &buffer, band_top, height);
-    assert!(bright > 300, "expected a lower-third caption, found {bright}");
+    assert!(
+        bright > 300,
+        "expected a lower-third caption, found {bright}"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }

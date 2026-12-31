@@ -2,8 +2,33 @@
 
 use std::path::{Path, PathBuf};
 
-use super::crop_math::{clip_name, even_down, is_full_frame, RectI, SizeI};
+use super::crop_math::{
+    MIN_CROP, RectI, SizeI, clip_name, even_down, even_floor, extends_outside, intersect,
+    is_full_frame,
+};
 use super::ffprobe::AudioStream;
+
+/// What fills the margin when the crop reaches past the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundMode {
+    /// Solid black, the neutral default.
+    #[default]
+    Black,
+    /// The same video scaled to cover the canvas, blurred and darkened.
+    Blur,
+}
+
+/// One region of the source copied over the output: the facecam case.
+///
+/// `source` is in display (post-rotation) pixels and lives inside the picture. `dest` is in canvas
+/// pixels, relative to the crop's top-left corner, so it stays put when the crop is resized or
+/// moved. Both are freely resizable; no aspect ratio is enforced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OverlaySpec {
+    pub source: RectI,
+    pub dest: RectI,
+}
 
 /// What the export produces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -104,6 +129,12 @@ pub struct ExportRequest {
     /// Areas to concatenate. With one or none, the single `crop`/`start`/`end` path is used.
     #[serde(default)]
     pub segments: Vec<Segment>,
+    /// Fill for the margin when the crop extends past the picture.
+    #[serde(default)]
+    pub background: BackgroundMode,
+    /// Region copied over the composition, shared by every area.
+    #[serde(default)]
+    pub overlay: Option<OverlaySpec>,
 }
 
 impl ExportRequest {
@@ -202,10 +233,7 @@ pub fn build_filters_for(r: &ExportRequest, seek: f64) -> Option<String> {
         } else {
             String::new()
         };
-        parts.push(format!(
-            "subtitles={}{shift}",
-            escape_filter_path(path)
-        ));
+        parts.push(format!("subtitles={}{shift}", escape_filter_path(path)));
     }
 
     if parts.is_empty() {
@@ -251,7 +279,10 @@ pub fn build_gif_filters(r: &ExportRequest) -> String {
 
     // Never upscale: a small clip stays small.
     if max_width < source_width {
-        parts.push(format!("scale={}:-2:flags=lanczos", even_down(max_width as f64)));
+        parts.push(format!(
+            "scale={}:-2:flags=lanczos",
+            even_down(max_width as f64)
+        ));
     }
 
     let fps = if r.gif_fps > 0 { r.gif_fps } else { GIF_FPS };
@@ -264,7 +295,250 @@ pub fn build_gif_filters(r: &ExportRequest) -> String {
     )
 }
 
-/// Audio tracks in output order: the chosen primary first, the rest in source order.
+/// True when the crop leaves the picture, so the export has to build a canvas.
+pub fn crop_reaches_outside(r: &ExportRequest) -> bool {
+    extends_outside(r.crop, r.display_size)
+}
+
+/// True when this crop needs a composed canvas instead of a plain `crop` filter.
+fn needs_composition(r: &ExportRequest, crop: RectI) -> bool {
+    r.overlay
+        .is_some_and(|overlay| sanitize_overlay(overlay, r.display_size).is_some())
+        || extends_outside(crop, r.display_size)
+}
+
+/// Even rectangle and destination that can actually be used by the graph.
+fn sanitize_overlay(overlay: OverlaySpec, frame: SizeI) -> Option<(RectI, RectI)> {
+    let visible = intersect(overlay.source, frame);
+    let source = RectI::new(
+        even_floor(visible.x as f64),
+        even_floor(visible.y as f64),
+        even_down(visible.w as f64),
+        even_down(visible.h as f64),
+    );
+    if source.w < MIN_CROP || source.h < MIN_CROP {
+        return None;
+    }
+
+    let dest = RectI::new(
+        even_floor(overlay.dest.x as f64),
+        even_floor(overlay.dest.y as f64),
+        even_down(overlay.dest.w as f64).max(MIN_CROP),
+        even_down(overlay.dest.h as f64).max(MIN_CROP),
+    );
+    Some((source, dest))
+}
+
+/// Blur strength scaled to the canvas, in pixels.
+fn blur_radius(canvas: SizeI) -> i32 {
+    let shortest = canvas.w.min(canvas.h).max(2) as f64;
+    (shortest / 24.0).round().clamp(4.0, 40.0) as i32
+}
+
+/// Filter chains that turn one input stream into the final crop canvas.
+///
+/// Geometry first, composition last:
+/// 1. the visible part of the frame is cropped;
+/// 2. a canvas of `crop.w`x`crop.h` is built, with black padding or a blurred cover-scale of the
+///    same video underneath (only the margin is ever seen, because the visible part covers the
+///    rest);
+/// 3. the overlay source region is scaled to its destination and laid on top.
+///
+/// Returns the chains and the label holding the canvas. `prefix` keeps labels unique when several
+/// segments share one graph.
+fn compose_canvas(
+    input: &str,
+    crop: RectI,
+    frame: SizeI,
+    overlay: Option<OverlaySpec>,
+    background: BackgroundMode,
+    prefix: &str,
+) -> (Vec<String>, String) {
+    let visible = intersect(crop, frame);
+    let outside = extends_outside(crop, frame);
+    let blur = background == BackgroundMode::Blur && outside;
+    let pip = overlay.and_then(|value| sanitize_overlay(value, frame));
+
+    // One input is reused by the background, the foreground and the PiP, so split it first:
+    // ffmpeg refuses to feed the same stream into more than one filter.
+    let uses = 1 + usize::from(blur) + usize::from(pip.is_some());
+    let mut chains: Vec<String> = Vec::new();
+    let mut streams: Vec<String> = Vec::new();
+    if uses == 1 {
+        streams.push(input.to_string());
+    } else {
+        let outputs: String = (0..uses).map(|i| format!("[{prefix}x{i}]")).collect();
+        chains.push(format!("{input}split={uses}{outputs}"));
+        streams.extend((0..uses).map(|i| format!("[{prefix}x{i}]")));
+    }
+
+    let mut next = 0;
+    let bg = if blur {
+        let source = streams[next].clone();
+        next += 1;
+        let radius = blur_radius(SizeI::new(crop.w, crop.h));
+        let label = format!("[{prefix}bg]");
+        chains.push(format!(
+            "{source}scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,\
+             crop={w}:{h},boxblur=luma_radius={radius}:luma_power=2:\
+             chroma_radius={radius}:chroma_power=2,\
+             eq=brightness=-0.18:saturation=0.9{label}",
+            w = crop.w,
+            h = crop.h
+        ));
+        Some(label)
+    } else {
+        None
+    };
+
+    let foreground = streams[next].clone();
+    next += 1;
+    let fg = format!("[{prefix}fg]");
+    if visible.x == 0
+        && visible.y == 0
+        && visible.w == even_down(frame.w as f64)
+        && visible.h == even_down(frame.h as f64)
+    {
+        chains.push(format!("{foreground}null{fg}"));
+    } else {
+        chains.push(format!(
+            "{foreground}crop={}:{}:{}:{}{fg}",
+            visible.w, visible.h, visible.x, visible.y
+        ));
+    }
+
+    // The base is the canvas: either the foreground itself (it covers it all), a pad, or the
+    // blurred background with the picture laid over it at its true position.
+    let base = if outside {
+        let label = format!("[{prefix}base]");
+        let pad_x = visible.x - crop.x;
+        let pad_y = visible.y - crop.y;
+        if let Some(background) = &bg {
+            chains.push(format!(
+                "{background}{fg}overlay={pad_x}:{pad_y}:format=auto{label}"
+            ));
+        } else {
+            chains.push(format!(
+                "{fg}pad={}:{}:{pad_x}:{pad_y}:color=black{label}",
+                crop.w, crop.h
+            ));
+        }
+        label
+    } else {
+        fg
+    };
+
+    let Some((source, dest)) = pip else {
+        return (chains, base);
+    };
+
+    let pip_source = streams[next].clone();
+    let pip_label = format!("[{prefix}pi]");
+    chains.push(format!(
+        "{pip_source}crop={}:{}:{}:{},scale={}:{}:flags=lanczos,setsar=1{pip_label}",
+        source.w, source.h, source.x, source.y, dest.w, dest.h
+    ));
+
+    let canvas = format!("[{prefix}canvas]");
+    chains.push(format!(
+        "{base}{pip_label}overlay={}:{}:format=auto{canvas}",
+        dest.x, dest.y
+    ));
+    (chains, canvas)
+}
+
+/// Composed video graph for one area: canvas, scale to the output size, burned captions.
+fn build_mp4_graph(r: &ExportRequest, seek: f64) -> (String, String) {
+    let (mut chains, canvas) = compose_canvas(
+        "[0:v]",
+        r.crop,
+        r.display_size,
+        r.overlay,
+        r.background,
+        "v",
+    );
+
+    let crop_size = SizeI::new(r.crop.w, r.crop.h);
+    let mut current = canvas;
+    if r.output_size != crop_size {
+        let label = "[vscale]";
+        chains.push(format!(
+            "{current}scale={}:{}:flags=lanczos{label}",
+            r.output_size.w, r.output_size.h
+        ));
+        current = label.to_string();
+    }
+
+    let burn = if r.subtitle_mode == SubtitleMode::Burn {
+        r.subtitle_file.as_ref().filter(|p| !p.trim().is_empty())
+    } else {
+        None
+    };
+    match burn {
+        Some(path) => {
+            let shift = if seek.abs() > 1e-6 {
+                format!(":setpts=PTS+{}/TB", num(seek))
+            } else {
+                String::new()
+            };
+            chains.push(format!(
+                "{current}subtitles={}{shift},setsar=1[vout]",
+                escape_filter_path(path)
+            ));
+        }
+        None => chains.push(format!("{current}setsar=1[vout]")),
+    }
+
+    (chains.join(";"), "[vout]".into())
+}
+
+/// Composed GIF graph: canvas, burned captions at full size, downscale, palette.
+fn build_gif_graph(r: &ExportRequest) -> (String, String) {
+    let (mut chains, canvas) = compose_canvas(
+        "[0:v]",
+        r.crop,
+        r.display_size,
+        r.overlay,
+        r.background,
+        "g",
+    );
+    let mut current = canvas;
+
+    let burn = if r.subtitle_mode == SubtitleMode::Burn {
+        r.subtitle_file.as_ref().filter(|p| !p.trim().is_empty())
+    } else {
+        None
+    };
+    if let Some(path) = burn {
+        let label = "[gsubs]";
+        chains.push(format!(
+            "{current}subtitles={}{label}",
+            escape_filter_path(path)
+        ));
+        current = label.to_string();
+    }
+
+    let max_width = if r.gif_max_width > 0 {
+        r.gif_max_width
+    } else {
+        GIF_MAX_WIDTH
+    };
+    if max_width < r.crop.w {
+        let label = "[gscale]";
+        chains.push(format!(
+            "{current}scale={}:-2:flags=lanczos{label}",
+            even_down(max_width as f64)
+        ));
+        current = label.to_string();
+    }
+
+    let fps = if r.gif_fps > 0 { r.gif_fps } else { GIF_FPS };
+    chains.push(format!("{current}fps={fps},setsar=1,split[ga][gb]"));
+    chains.push("[ga]palettegen=stats_mode=diff[gp]".into());
+    chains.push("[gb][gp]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle[gif]".into());
+    (chains.join(";"), "[gif]".into())
+}
+
 ///
 /// The order of `-map` decides the order of the tracks in the output, and players (and every
 /// social network) take the first one as the default. Reordering is therefore the whole feature.
@@ -293,33 +567,26 @@ pub fn build_args(r: &ExportRequest, destination: &str) -> Vec<String> {
     }
 }
 
-/// Video chain for one segment: trim, crop, fit to the output size, optional burned captions.
+/// Video chain for one segment: trim, crop/compose, fit to the output size, optional captions.
 ///
 /// `offset` is the second the input starts at. With several segments the input is the whole file,
 /// so the trim is absolute; a single segment is seeked with `-ss` first and the trim is relative.
 /// Measured on a 5 GB 4K file: `trim` on absolute timestamps makes ffmpeg decode from frame 0 and
 /// drop everything before the cut, which turned a 5 s clip into an 8 minute render.
-fn segment_chain(
+fn segment_chains(
     r: &ExportRequest,
     seg: &Segment,
     index: usize,
     burn: bool,
     offset: f64,
-) -> String {
-    let mut chain = format!(
+) -> Vec<String> {
+    let trim = format!(
         "[v{index}s]trim=start={}:end={},setpts=PTS-STARTPTS",
         num(seg.start_seconds - offset),
         num(seg.end_seconds - offset)
     );
 
     let full = is_full_frame(seg.crop, r.display_size);
-    if !full {
-        chain.push_str(&format!(
-            ",crop={}:{}:{}:{}",
-            seg.crop.w, seg.crop.h, seg.crop.x, seg.crop.y
-        ));
-    }
-
     let crop_size = if full {
         SizeI::new(
             even_down(r.display_size.w as f64),
@@ -329,26 +596,65 @@ fn segment_chain(
         SizeI::new(seg.crop.w, seg.crop.h)
     };
 
-    // Concatenation needs identical frames. A segment with another aspect is fitted and padded
-    // instead of stretched, so nobody gets a distorted face.
+    // Plain crop path: one chain, exactly as before the composition existed.
+    if !needs_composition(r, seg.crop) {
+        let mut chain = trim;
+        if !full {
+            chain.push_str(&format!(
+                ",crop={}:{}:{}:{}",
+                seg.crop.w, seg.crop.h, seg.crop.x, seg.crop.y
+            ));
+        }
+        if crop_size != r.output_size {
+            chain.push_str(&format!(
+                ",scale={w}:{h}:force_original_aspect_ratio=decrease,\
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+                w = r.output_size.w,
+                h = r.output_size.h
+            ));
+        }
+        chain.push_str(",setsar=1");
+        if burn && let Some(path) = seg.subtitle_file.as_ref().filter(|p| !p.trim().is_empty()) {
+            chain.push_str(&format!(",subtitles={}", escape_filter_path(path)));
+        }
+        chain.push_str(&format!("[v{index}]"));
+        return vec![chain];
+    }
+
+    // Composed path: the canvas is built first, then fitted and captioned.
+    let mut chains = Vec::new();
+    let trimmed = format!("[vg{index}]");
+    chains.push(format!("{trim}{trimmed}"));
+    let (mut parts, mut current) = compose_canvas(
+        &trimmed,
+        seg.crop,
+        r.display_size,
+        r.overlay,
+        r.background,
+        &format!("c{index}"),
+    );
+    chains.append(&mut parts);
+
     if crop_size != r.output_size {
-        chain.push_str(&format!(
-            ",scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+        let label = format!("[vf{index}]");
+        chains.push(format!(
+            "{current}scale={w}:{h}:force_original_aspect_ratio=decrease,\
+             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2{label}",
             w = r.output_size.w,
             h = r.output_size.h
         ));
+        current = label;
     }
 
-    chain.push_str(",setsar=1");
-
-    if burn
-        && let Some(path) = seg.subtitle_file.as_ref().filter(|p| !p.trim().is_empty())
-    {
-        chain.push_str(&format!(",subtitles={}", escape_filter_path(path)));
+    if burn && let Some(path) = seg.subtitle_file.as_ref().filter(|p| !p.trim().is_empty()) {
+        chains.push(format!(
+            "{current}subtitles={},setsar=1[v{index}]",
+            escape_filter_path(path)
+        ));
+    } else {
+        chains.push(format!("{current}setsar=1[v{index}]"));
     }
-
-    chain.push_str(&format!("[v{index}]"));
-    chain
+    chains
 }
 
 /// Filter graph that concatenates every segment, plus the `-map` targets it produces.
@@ -372,7 +678,7 @@ fn concat_graph(r: &ExportRequest, format: OutputFormat) -> (String, Vec<String>
 
     let burn = r.subtitle_mode == SubtitleMode::Burn;
     for (index, segment) in r.segments.iter().enumerate() {
-        chains.push(segment_chain(r, segment, index, burn, offset));
+        chains.extend(segment_chains(r, segment, index, burn, offset));
     }
 
     let video_ins: String = (0..n).map(|i| format!("[v{i}]")).collect();
@@ -495,13 +801,9 @@ fn build_concat_gif_args(r: &ExportRequest, destination: &str) -> Vec<String> {
 
 fn push_video_codec(args: &mut Vec<String>, force_x264: bool) {
     let options: [&str; 6] = if force_x264 {
-        [
-            "-c:v", "libx264", "-preset", "medium", "-crf", "20",
-        ]
+        ["-c:v", "libx264", "-preset", "medium", "-crf", "20"]
     } else {
-        [
-            "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
-        ]
+        ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr"]
     };
     args.extend(options.iter().map(|s| s.to_string()));
     if !force_x264 {
@@ -540,8 +842,16 @@ fn build_gif_args(r: &ExportRequest, destination: &str) -> Vec<String> {
     args.push("-i".into());
     args.push(r.source.clone());
 
-    args.push("-vf".into());
-    args.push(build_gif_filters(r));
+    if needs_composition(r, r.crop) {
+        let (graph, label) = build_gif_graph(r);
+        args.push("-filter_complex".into());
+        args.push(graph);
+        args.push("-map".into());
+        args.push(label);
+    } else {
+        args.push("-vf".into());
+        args.push(build_gif_filters(r));
+    }
 
     args.extend(
         ["-an", "-loop", "0", "-progress", "pipe:1", "-nostats"]
@@ -568,7 +878,9 @@ fn build_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
 
     // A soft subtitle track is a second input; burned subtitles go through the filter chain.
     let embed_subs = r.subtitle_mode == SubtitleMode::Embed
-        && r.subtitle_file.as_ref().is_some_and(|p| !p.trim().is_empty());
+        && r.subtitle_file
+            .as_ref()
+            .is_some_and(|p| !p.trim().is_empty());
     if embed_subs {
         args.push("-i".into());
         args.push(r.subtitle_file.clone().unwrap_or_default());
@@ -577,8 +889,17 @@ fn build_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
     let ordered = ordered_audio(r);
 
     // Video: exactly one track. Audio: every track, never dropped, primary first.
-    args.push("-map".into());
-    args.push("0:v:0".into());
+    let composed = needs_composition(r, r.crop);
+    if composed {
+        let (graph, label) = build_mp4_graph(r, seek);
+        args.push("-filter_complex".into());
+        args.push(graph);
+        args.push("-map".into());
+        args.push(label);
+    } else {
+        args.push("-map".into());
+        args.push("0:v:0".into());
+    }
     for stream in &ordered {
         args.push("-map".into());
         args.push(format!("0:a:{}", stream.index));
@@ -588,7 +909,7 @@ fn build_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
         args.push("1:0".into());
     }
 
-    if let Some(filters) = build_filters_for(r, seek) {
+    if !composed && let Some(filters) = build_filters_for(r, seek) {
         args.push("-vf".into());
         args.push(filters);
     }
@@ -719,6 +1040,8 @@ mod tests {
             subtitle_language: String::new(),
             primary_audio: None,
             segments: Vec::new(),
+            background: BackgroundMode::Black,
+            overlay: None,
         }
     }
 
@@ -754,6 +1077,143 @@ mod tests {
         assert!(filters.ends_with("setsar=1"));
     }
 
+    fn graph_of(args: &[String]) -> &str {
+        let at = args
+            .iter()
+            .position(|a| a == "-filter_complex")
+            .expect("graph");
+        &args[at + 1]
+    }
+
+    #[test]
+    fn an_out_of_frame_crop_builds_a_black_canvas() {
+        let mut r = request();
+        r.crop = RectI::new(-100, -40, 1080, 1600);
+        r.output_size = SizeI::new(1080, 1600);
+
+        let args = build_args(&r, "out.mp4");
+        let graph = graph_of(&args);
+        assert!(graph.contains("crop=980:1080:0:0"), "{graph}");
+        assert!(
+            graph.contains("pad=1080:1600:100:40:color=black"),
+            "{graph}"
+        );
+        assert!(graph.contains("setsar=1[vout]"), "{graph}");
+        assert!(args.join(" ").contains("-map [vout]"));
+    }
+
+    #[test]
+    fn an_out_of_frame_crop_with_blur_covers_darkens_and_overlays() {
+        let mut r = request();
+        r.crop = RectI::new(-100, -40, 1080, 1600);
+        r.output_size = SizeI::new(1080, 1600);
+        r.background = BackgroundMode::Blur;
+
+        let args = build_args(&r, "out.mp4");
+        let graph = graph_of(&args);
+        assert!(
+            graph.contains(
+                "scale=1080:1600:force_original_aspect_ratio=increase:force_divisible_by=2"
+            ),
+            "{graph}"
+        );
+        assert!(graph.contains("boxblur=luma_radius="), "{graph}");
+        assert!(graph.contains("eq=brightness=-0.18"), "{graph}");
+        assert!(graph.contains("overlay=100:40"), "{graph}");
+        assert!(!graph.contains("pad="), "{graph}");
+    }
+
+    #[test]
+    fn the_overlay_is_cropped_scaled_and_placed() {
+        let mut r = request();
+        r.overlay = Some(OverlaySpec {
+            source: RectI::new(200, 100, 400, 300),
+            dest: RectI::new(50, 60, 200, 150),
+        });
+
+        let args = build_args(&r, "out.mp4");
+        let graph = graph_of(&args);
+        assert!(graph.contains("crop=400:300:200:100"), "{graph}");
+        assert!(graph.contains("scale=200:150"), "{graph}");
+        assert!(graph.contains("overlay=50:60:format=auto"), "{graph}");
+        assert!(!graph.contains("pad="), "{graph}");
+        assert!(args.join(" ").contains("-map [vout]"));
+    }
+
+    #[test]
+    fn the_overlay_source_is_clamped_to_the_picture() {
+        let mut r = request();
+        r.overlay = Some(OverlaySpec {
+            source: RectI::new(-50, -50, 400, 300),
+            dest: RectI::new(0, 0, 300, 200),
+        });
+
+        let args = build_args(&r, "out.mp4");
+        let graph = graph_of(&args);
+        assert!(graph.contains("crop=350:250:0:0"), "{graph}");
+    }
+
+    #[test]
+    fn a_fully_outside_overlay_source_is_ignored() {
+        let mut r = request();
+        r.overlay = Some(OverlaySpec {
+            source: RectI::new(4000, 4000, 100, 100),
+            dest: RectI::new(0, 0, 300, 200),
+        });
+
+        let args = build_args(&r, "out.mp4");
+        assert!(!args.join(" ").contains("-filter_complex"));
+    }
+
+    #[test]
+    fn a_composed_export_burns_captions_after_the_scale() {
+        let mut r = request();
+        r.crop = RectI::new(-100, 0, 1080, 1920);
+        r.display_size = SizeI::new(1920, 1080);
+        r.output_size = SizeI::new(720, 1280);
+        r.subtitle_mode = SubtitleMode::Burn;
+        r.subtitle_file = Some(r"C:\videos\clip.ass".into());
+
+        let args = build_args(&r, "out.mp4");
+        let graph = graph_of(&args);
+        let scale_at = graph.find("scale=720:1280").expect("scale");
+        let subs_at = graph.find("subtitles=").expect("subtitles");
+        assert!(scale_at < subs_at, "{graph}");
+        assert!(graph.contains("setpts=PTS"), "{graph}");
+    }
+
+    #[test]
+    fn a_composed_gif_ends_in_a_palette() {
+        let mut r = request();
+        r.format = OutputFormat::Gif;
+        r.crop = RectI::new(-100, -40, 480, 800);
+        r.display_size = SizeI::new(1920, 1080);
+        r.output_size = SizeI::new(480, 800);
+
+        let args = build_args(&r, "out.gif");
+        let line = args.join(" ");
+        let graph = graph_of(&args);
+        assert!(line.contains("-map [gif]"), "{line}");
+        assert!(!line.contains("-vf"), "{line}");
+        assert!(graph.contains("pad=480:800:100:40"), "{graph}");
+        assert!(graph.contains("palettegen"), "{graph}");
+        assert!(graph.contains("paletteuse"), "{graph}");
+    }
+
+    #[test]
+    fn concat_composes_segments_that_leave_the_picture() {
+        let mut r = two_segments();
+        r.segments[0].crop = RectI::new(100, -100, 608, 1300);
+
+        let args = build_args(&r, "out.mp4");
+        let graph = graph_of(&args);
+        assert!(graph.contains("[vg0]"), "{graph}");
+        assert!(graph.contains("pad=608:1300"), "{graph}");
+        // The second segment keeps the plain crop path.
+        assert!(graph.contains("crop=608:1080:900:0"), "{graph}");
+        assert!(graph.contains("concat=n=2:v=1:a=0[vcat]"), "{graph}");
+    }
+
     #[test]
     fn full_frame_with_new_output_scales_only() {
         let mut r = request();
@@ -787,17 +1247,16 @@ mod tests {
         assert_eq!(args[ss + 1], "2");
         // `-t` is the length of the selection: 6 - 2 = 4.
         assert_eq!(args[t + 1], "4");
-        assert!(!args.contains(&"-to".to_string()), "`-to` before -i is absolute: {args:?}");
+        assert!(
+            !args.contains(&"-to".to_string()),
+            "`-to` before -i is absolute: {args:?}"
+        );
     }
 
     #[test]
     fn every_audio_track_is_mapped() {
         let mut r = request();
-        r.audio_streams = vec![
-            audio(0, "aac", 2),
-            audio(1, "ac3", 6),
-            audio(2, "opus", 1),
-        ];
+        r.audio_streams = vec![audio(0, "aac", 2), audio(1, "ac3", 6), audio(2, "opus", 1)];
         let args = build_args(&r, "out.mp4");
         let line = args.join(" ");
 
@@ -908,7 +1367,10 @@ mod tests {
 
         assert!(filters.starts_with("crop=300:200:100:50"));
         // 300px crop is already below the cap; `bayer_scale` in paletteuse must not confuse this.
-        assert!(!filters.contains("scale=480"), "should not downscale a small crop");
+        assert!(
+            !filters.contains("scale=480"),
+            "should not downscale a small crop"
+        );
         assert!(filters.contains("split[a][b]"));
 
         r.crop = RectI::new(0, 0, 1920, 1080);
@@ -918,7 +1380,10 @@ mod tests {
 
     #[test]
     fn escape_filter_path_makes_a_windows_path_safe() {
-        assert_eq!(escape_filter_path(r"C:\videos\a.ass"), r"'C\:/videos/a.ass'");
+        assert_eq!(
+            escape_filter_path(r"C:\videos\a.ass"),
+            r"'C\:/videos/a.ass'"
+        );
         assert_eq!(escape_filter_path("/tmp/a.ass"), "'/tmp/a.ass'");
         assert_eq!(
             escape_filter_path(r"D:\meu vídeo\b.ass"),
@@ -936,7 +1401,10 @@ mod tests {
         r.subtitle_file = Some(r"C:\videos\clip.ass".into());
 
         let filters = build_filters(&r).expect("filters");
-        assert!(filters.contains(r"subtitles='C\:/videos/clip.ass'"), "{filters}");
+        assert!(
+            filters.contains(r"subtitles='C\:/videos/clip.ass'"),
+            "{filters}"
+        );
         assert!(filters.ends_with("setsar=1"));
         assert!(!build_args(&r, "out.mp4").join(" ").contains("-c:s"));
     }
@@ -988,8 +1456,14 @@ mod tests {
 
         let subs_at = filters.find("subtitles=").expect("subtitles filter");
         let scale_at = filters.find("scale=").expect("scale filter");
-        assert!(subs_at < scale_at, "captions must be drawn at full size: {filters}");
-        assert!(filters.contains(r"subtitles='C\:/videos/clip.ass'"), "{filters}");
+        assert!(
+            subs_at < scale_at,
+            "captions must be drawn at full size: {filters}"
+        );
+        assert!(
+            filters.contains(r"subtitles='C\:/videos/clip.ass'"),
+            "{filters}"
+        );
         assert!(filters.contains("palettegen"));
     }
 
@@ -1018,11 +1492,7 @@ mod tests {
     fn primary_audio_is_mapped_first_and_marked_default() {
         let mut r = request();
         // Non-AAC, so the per-track encode options are visible instead of `-c:a copy`.
-        r.audio_streams = vec![
-            audio(0, "ac3", 2),
-            audio(1, "ac3", 2),
-            audio(2, "ac3", 6),
-        ];
+        r.audio_streams = vec![audio(0, "ac3", 2), audio(1, "ac3", 2), audio(2, "ac3", 6)];
         r.primary_audio = Some(2);
 
         let args = build_args(&r, "out.mp4");
@@ -1130,7 +1600,10 @@ mod tests {
             graph.contains("scale=1080:1920:force_original_aspect_ratio=decrease"),
             "{graph}"
         );
-        assert!(graph.contains("pad=1080:1920:(ow-iw)/2:(oh-ih)/2"), "{graph}");
+        assert!(
+            graph.contains("pad=1080:1920:(ow-iw)/2:(oh-ih)/2"),
+            "{graph}"
+        );
     }
 
     #[test]

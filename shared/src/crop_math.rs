@@ -102,6 +102,14 @@ pub fn even_down(v: f64) -> i32 {
     ((v / 2.0).floor() as i32) * 2
 }
 
+/// Largest even integer <= v, allowing negatives (canvas coordinates can leave the picture).
+pub fn even_floor(v: f64) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    ((v / 2.0).floor() as i32) * 2
+}
+
 /// Smallest even integer >= v, never below [`MIN_CROP`].
 pub fn even_up(v: f64) -> i32 {
     if !v.is_finite() || v <= MIN_CROP as f64 {
@@ -240,6 +248,55 @@ pub fn move_rect(start: RectI, frame: SizeI, dx: i32, dy: i32) -> RectI {
         RectI::new(start.x + dx, start.y + dy, start.w, start.h),
         frame,
     )
+}
+
+/// Part of a rectangle that falls inside a frame; zero-sized when they do not overlap.
+pub fn intersect(r: RectI, frame: SizeI) -> RectI {
+    let left = r.x.max(0);
+    let top = r.y.max(0);
+    let right = r.right().min(frame.w);
+    let bottom = r.bottom().min(frame.h);
+    if right <= left || bottom <= top {
+        RectI::new(left, top, 0, 0)
+    } else {
+        RectI::new(left, top, right - left, bottom - top)
+    }
+}
+
+/// True when any edge of the rectangle leaves the frame.
+pub fn extends_outside(r: RectI, frame: SizeI) -> bool {
+    r.x < 0 || r.y < 0 || r.right() > frame.w || r.bottom() > frame.h
+}
+
+/// Clamps a crop that may extend past the frame, keeping it even and at least [`MIN_CROP`]
+/// pixels overlapping the picture on each axis.
+///
+/// A crop that leaves the frame is how extra canvas is added: the video is placed inside the
+/// rectangle and the uncovered margin is filled (black or blurred). Requiring a small overlap
+/// keeps the crop reachable from the preview instead of letting it drift fully off screen.
+pub fn clamp_canvas(r: RectI, frame: SizeI) -> RectI {
+    let w = even_down(r.w as f64).max(MIN_CROP);
+    let h = even_down(r.h as f64).max(MIN_CROP);
+
+    let min_x = MIN_CROP - w;
+    let max_x = without_odd(even_down((frame.w - MIN_CROP) as f64));
+    let min_y = MIN_CROP - h;
+    let max_y = without_odd(even_down((frame.h - MIN_CROP) as f64));
+
+    let x = even_floor(r.x as f64);
+    let y = even_floor(r.y as f64);
+    let x = if min_x <= max_x {
+        x.clamp(min_x, max_x)
+    } else {
+        even_down((frame.w - w) as f64 / 2.0)
+    };
+    let y = if min_y <= max_y {
+        y.clamp(min_y, max_y)
+    } else {
+        even_down((frame.h - h) as f64 / 2.0)
+    };
+
+    RectI::new(x, y, w, h)
 }
 
 /// Longest side the export ever uses. A 4K crop is downscaled to this, keeping the aspect.
@@ -554,6 +611,52 @@ mod tests {
             -100,
         );
         assert_eq!((r.x, r.y), (0, 0));
+    }
+
+    #[test]
+    fn intersection_is_the_visible_slice_of_an_outside_crop() {
+        let frame = SizeI::new(1920, 1080);
+        assert_eq!(
+            intersect(RectI::new(-100, -50, 800, 600), frame),
+            RectI::new(0, 0, 700, 550)
+        );
+        assert_eq!(
+            intersect(RectI::new(1800, 1000, 400, 400), frame),
+            RectI::new(1800, 1000, 120, 80)
+        );
+        assert_eq!(
+            intersect(RectI::new(-800, 0, 400, 400), frame),
+            RectI::new(0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn outside_detection_checks_every_edge() {
+        let frame = SizeI::new(1920, 1080);
+        assert!(!extends_outside(RectI::new(0, 0, 1920, 1080), frame));
+        assert!(extends_outside(RectI::new(-2, 0, 1920, 1080), frame));
+        assert!(extends_outside(RectI::new(0, 0, 1922, 1080), frame));
+        assert!(extends_outside(RectI::new(0, 1000, 100, 100), frame));
+    }
+
+    #[test]
+    fn canvas_clamp_allows_extra_room_and_keeps_some_picture_visible() {
+        let frame = SizeI::new(1920, 1080);
+        let tall = clamp_canvas(RectI::new(656, -400, 608, 1880), frame);
+        assert_eq!(tall, RectI::new(656, -400, 608, 1880));
+
+        // A crop dragged fully off screen is pulled back until [`MIN_CROP`] pixels overlap.
+        let lost = clamp_canvas(RectI::new(-5000, -5000, 608, 1080), frame);
+        assert_eq!(lost.x, MIN_CROP - 608);
+        assert_eq!(lost.y, MIN_CROP - 1080);
+        assert_eq!(lost.right(), MIN_CROP);
+        assert_eq!(lost.bottom(), MIN_CROP);
+
+        // Values stay even, and size is never below the minimum.
+        let tiny = clamp_canvas(RectI::new(3, 3, 2, 2), frame);
+        assert_eq!((tiny.w, tiny.h), (MIN_CROP, MIN_CROP));
+        assert_eq!(tiny.x % 2, 0);
+        assert_eq!(tiny.y % 2, 0);
     }
 
     #[test]

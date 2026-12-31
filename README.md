@@ -2,7 +2,7 @@
 
 Cut one range out of a video, crop a rectangle, save the result next to the source. ffmpeg does the encoding.
 
-[![Baixar](https://img.shields.io/badge/baixar-v1.0.0-4f9be0?style=for-the-badge)](https://github.com/Chrisdbhr/clipcrop/releases/latest)
+[<img src="https://img.shields.io/badge/baixar-v1.0.0-4f9be0?style=for-the-badge" alt="Baixar">](https://github.com/Chrisdbhr/clipcrop/releases/latest)
 
 The button downloads the newest release. The badge shows which version that is, and the release workflow updates it on every tag.
 
@@ -25,7 +25,7 @@ An area is a rectangle plus its own time range. Save renders **every area, in ti
 
 Each band shows its own length, milliseconds included, and changes colour as it grows: **yellow** past 30 s, **orange** past 60 s, **red** past 90 s. A band too narrow to print the text shows the same value in an instant tooltip on hover. These are suggestions for vertical feeds, not platform limits — YouTube Shorts accepts up to 180 s, Instagram Reels 3 min and TikTok 10 min. The thresholds live in `LENGTH_WARN`, `LENGTH_LONG` and `LENGTH_OVER` in `ui/app.js`.
 
-The strip under the timeline is a read-only summary, not a form: the active area, its length with the same colour hint, the crop size, and the source's dimensions, frame rate and full length. The only controls there are **Áudio** and **Legenda**.
+The strip under the timeline is a read-only summary, not a form: the active area, its length with the same colour hint, the crop size, and the source's dimensions, frame rate and full length. The only controls there are **Áudio**, **Legenda**, **Overlay** and **Fundo desfocado**.
 
 ### Timeline zoom
 
@@ -40,6 +40,17 @@ The window opens maximized, so the timeline gets the full width of the screen.
 - Drag a handle to resize. The default grows the rectangle **from its centre**; holding **Alt** anchors the opposite edge instead.
 - **Shift** keeps the ratio the drag started with. Guides for 16:9, 4:3, 1:1 and 9:16 appear while you drag and snap within 5%.
 - `R` puts the active area back to 9:16.
+- The crop may leave the picture. Drag an edge past the video and the output grows to include the extra space; the picture stays where it is inside the larger canvas. This is how a facecam gets a band above the game. The preview zooms out to fit the extra canvas, with a margin so edge handles stay reachable.
+
+### Overlay
+
+Use **Overlay** to copy a region of the picture — the facecam, a scoreboard, a chat — somewhere else in the output.
+
+- The cyan box on the video is the source; the amber box on the canvas is the copy. Drag either one to move it; the eight handles resize it freely, with no aspect lock.
+- The copy is composited after the crop and before burned captions, so a caption stays readable over it.
+- The destination is stored relative to the canvas, so it keeps its place in the output when the crop moves or grows.
+- Turning **Fundo desfocado** on fills the margin left by an out-of-picture crop with the same video scaled to cover the canvas, blurred and darkened, instead of solid black. It sits behind the picture, so only the margin is affected.
+- Overlay and background travel in the project file with the areas and crops.
 
 ### Playback
 
@@ -53,7 +64,7 @@ Save writes `<name>_clip.mp4` beside the source and never overwrites. The GIF bu
 
 The hint line at the bottom follows the pointer: crop shortcuts over the picture, timeline shortcuts over the timeline.
 
-The **⚙** button opens the settings: the Windows context-menu entry (“Editar com ClipCrop”), plus the version, the encoder and the log path.
+The gear button at the right end of the toolbar opens the settings: the Windows context-menu entry (“Editar com ClipCrop”), plus the version, the encoder and the log path.
 
 ## Opening
 
@@ -63,19 +74,21 @@ MKV, AVI and TS are remuxed once to a cached faststart MP4 in `%TEMP%\clipcrop-p
 
 ## Project
 
-Every edit is saved automatically to `<video file name>.clipcrop.json` beside the video: areas, crops, time ranges, the chosen audio track, the subtitle mode and the caption paths. Opening the same video restores all of it, including the burned-caption preview.
+Every edit is saved automatically to `<video file name>.clipcrop.json` beside the video: areas, crops, time ranges, the chosen audio track, the subtitle mode, the caption paths, the overlay copy and the margin fill. Opening the same video restores all of it, including the burned-caption preview.
 
 The file sits next to the source on purpose — it survives reinstalls and travels with the video. A project is only applied when its recorded duration and dimensions still match the file, so re-encoding or replacing the video starts clean instead of loading stale areas. If a caption file was deleted, the areas still come back and the missing caption is logged.
 
 ## Logs
 
-Everything the app does — ffmpeg argv, export result, each transcription, project writes, frontend errors — goes to `%TEMP%\clipcrop-rs.log`. The **⚙** dialog has an **Abrir log** button that opens Explorer with the file selected, ready to attach to a bug report.
+Everything the app does — ffmpeg argv, export result, each transcription, project writes, frontend errors — goes to `%TEMP%\clipcrop-rs.log`. The gear dialog has an **Abrir log** button that opens Explorer with the file selected, so it can be attached to a bug report.
 
 ## Output
 
 The MP4 uses H.264 High profile in yuv420p with faststart. Every audio track is kept: the probe lists them all and each one is mapped, re-encoded to AAC-LC when the source codec is not safe inside MP4 (AC3, DTS, Opus, Vorbis). Language tags survive. A three track file comes out with three tracks.
 
 The longest side of the output is capped at **1920 px** (`MAX_OUTPUT_SIDE` in `crop_math.rs`): a 2160×2160 crop of a 4K recording comes out at 1920×1920, and a full 4K frame at 1920×1080. The aspect is kept and the size stays even. Smaller crops are never upscaled; the summary chip's tooltip says when the export is smaller than the crop.
+
+A crop that leaves the picture is composed at its full canvas size before the scale, so a 9:16 canvas with an extra band above the game keeps the output dimensions the preview shows. The margin is black or the blurred cover-scale, and the overlay copy is drawn at its destination before captions are burned.
 
 The progress bar counts the whole selection, so four short areas read as one job from 0 to 100%. A single area is seeked before the input, and a multi-area export seeks to the first cut and trims relatively inside the graph — without that, ffmpeg decodes a 5 GB 4K file from frame 0 for every cut. Measured on a 3081 s 4K recording: four areas of 22.8 s went from **8 min 1 s** to **2 min 12 s**, and the output dropped from 2160×2160 to 1920×1920.
 
