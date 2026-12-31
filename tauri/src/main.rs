@@ -25,7 +25,8 @@ fn main() -> ExitCode {
         return ExitCode::from(selftest(clip) as u8);
     }
 
-    if args.iter().any(|a| a == "--install-shell") || args.iter().any(|a| a == "--uninstall-shell") {
+    if args.iter().any(|a| a == "--install-shell") || args.iter().any(|a| a == "--uninstall-shell")
+    {
         let install = args.iter().any(|a| a == "--install-shell");
         return match clipcrop_tauri::set_shell(install) {
             Ok(message) => {

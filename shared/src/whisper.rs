@@ -107,7 +107,10 @@ pub fn detect() -> Result<WhisperSetup, String> {
                     language,
                 });
             }
-            Ok(false) => reasons.push(format!("{}: faster_whisper not importable", candidate.display())),
+            Ok(false) => reasons.push(format!(
+                "{}: faster_whisper not importable",
+                candidate.display()
+            )),
             Err(err) => reasons.push(format!("{}: {err}", candidate.display())),
         }
     }
@@ -178,11 +181,7 @@ pub fn script_args(input: &Path, output: &Path, setup: &WhisperSetup, vad: bool)
 }
 
 /// Runs the transcription and parses the JSON it writes.
-pub fn transcribe(
-    setup: &WhisperSetup,
-    input: &Path,
-    vad: bool,
-) -> Result<Transcript, String> {
+pub fn transcribe(setup: &WhisperSetup, input: &Path, vad: bool) -> Result<Transcript, String> {
     let dir = std::env::temp_dir().join(format!("clipcrop-whisper-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
@@ -401,7 +400,9 @@ pub fn build_ass(transcript: &Transcript, size: SizeI, anchor_y: Option<f64>) ->
     ));
 
     out.push_str("[Events]\n");
-    out.push_str("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    out.push_str(
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    );
     for chunk in chunks {
         out.push_str(&format!(
             "Dialogue: 0,{},{},ClipCrop,,0,0,0,,{{\\pos({},{})}}{}\n",
@@ -513,9 +514,17 @@ mod tests {
             .map(|i| word(i as f64 * 0.4, i as f64 * 0.4 + 0.35, "palavra"))
             .collect();
         let chunks = chunk_words(&words, 10, 0.5, 1.0);
-        assert!(chunks.len() >= 4, "long chunks must be split: {}", chunks.len());
+        assert!(
+            chunks.len() >= 4,
+            "long chunks must be split: {}",
+            chunks.len()
+        );
         for chunk in &chunks {
-            assert!(chunk.end - chunk.start <= 1.5, "chunk too long: {:?}", chunk);
+            assert!(
+                chunk.end - chunk.start <= 1.5,
+                "chunk too long: {:?}",
+                chunk
+            );
         }
     }
 
@@ -595,20 +604,29 @@ mod tests {
         assert!(ass.contains("{\\pos(540,1114)}olá pessoal hoje"));
         assert!(ass.contains("{\\pos(540,1114)}vamos ver"));
         assert!(ass.contains("{\\pos(540,1114)}isso funciona"));
-        assert!(!ass.contains("olá pessoal hoje vamos"), "must not exceed 3 words");
+        assert!(
+            !ass.contains("olá pessoal hoje vamos"),
+            "must not exceed 3 words"
+        );
     }
 
     #[test]
     fn square_ass_also_caps_at_three_words() {
         let ass = build_ass(&transcript(), SizeI::new(1080, 1080), None);
         assert!(ass.contains("{\\pos(540,626)}olá pessoal hoje"));
-        assert!(!ass.contains("olá pessoal hoje vamos"), "must not exceed 3 words");
+        assert!(
+            !ass.contains("olá pessoal hoje vamos"),
+            "must not exceed 3 words"
+        );
     }
 
     #[test]
     fn a_wide_video_also_caps_at_three_words() {
         let ass = build_ass(&transcript(), SizeI::new(1920, 1080), None);
-        assert!(!ass.contains("olá pessoal hoje vamos"), "must not exceed 3 words");
+        assert!(
+            !ass.contains("olá pessoal hoje vamos"),
+            "must not exceed 3 words"
+        );
         assert!(ass.contains("{\\pos(960,972)}olá pessoal hoje"));
     }
 
@@ -627,7 +645,10 @@ mod tests {
         assert!(moved_ass.contains("{\\pos(540,1440)}olá pessoal hoje"));
         assert!(moved_ass.contains("PlayResY: 1920"));
         assert!(moved_ass.contains("[Events]"));
-        assert!(moved_ass.contains("0:00:00.00,0:00:00.90"), "timing must survive");
+        assert!(
+            moved_ass.contains("0:00:00.00,0:00:00.90"),
+            "timing must survive"
+        );
     }
 
     #[test]

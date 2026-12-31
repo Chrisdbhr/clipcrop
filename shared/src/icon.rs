@@ -332,7 +332,7 @@ mod tests {
         for size in [8, 16, 24, 32, 48, 64, 256] {
             let pixels = icon_rgba(size);
             assert_eq!(pixels.len(), (size * size * 4) as usize);
-            assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+            assert!(pixels.chunks(4).any(|p| p[3] > 0));
         }
     }
 

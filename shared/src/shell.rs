@@ -68,7 +68,8 @@ pub fn install(exe: &str, menu_text: &str, root: &str) -> Result<(), String> {
         .create(format!(r"{root}\{PROG_ID}"))
         .map_err(|e| e.to_string())?;
     prog.set_string("", APP_NAME).map_err(|e| e.to_string())?;
-    prog.set_string("FriendlyTypeName", APP_NAME).map_err(|e| e.to_string())?;
+    prog.set_string("FriendlyTypeName", APP_NAME)
+        .map_err(|e| e.to_string())?;
     let prog_icon = CURRENT_USER
         .create(format!(r"{root}\{PROG_ID}\DefaultIcon"))
         .map_err(|e| e.to_string())?;
@@ -76,7 +77,9 @@ pub fn install(exe: &str, menu_text: &str, root: &str) -> Result<(), String> {
     let prog_cmd = CURRENT_USER
         .create(format!(r"{root}\{PROG_ID}\shell\open\command"))
         .map_err(|e| e.to_string())?;
-    prog_cmd.set_string("", &command).map_err(|e| e.to_string())?;
+    prog_cmd
+        .set_string("", &command)
+        .map_err(|e| e.to_string())?;
 
     let app_key = CURRENT_USER
         .create(format!(r"{root}\Applications\{APP_NAME}.exe"))
@@ -89,13 +92,19 @@ pub fn install(exe: &str, menu_text: &str, root: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     app_icon.set_string("", &icon).map_err(|e| e.to_string())?;
     let app_cmd = CURRENT_USER
-        .create(format!(r"{root}\Applications\{APP_NAME}.exe\shell\open\command"))
+        .create(format!(
+            r"{root}\Applications\{APP_NAME}.exe\shell\open\command"
+        ))
         .map_err(|e| e.to_string())?;
-    app_cmd.set_string("", &command).map_err(|e| e.to_string())?;
+    app_cmd
+        .set_string("", &command)
+        .map_err(|e| e.to_string())?;
 
     // SupportedTypes is what makes the app appear in "Open with" for those extensions.
     let supported = CURRENT_USER
-        .create(format!(r"{root}\Applications\{APP_NAME}.exe\SupportedTypes"))
+        .create(format!(
+            r"{root}\Applications\{APP_NAME}.exe\SupportedTypes"
+        ))
         .map_err(|e| e.to_string())?;
     for ext in EXTENSIONS {
         supported.set_string(ext, "").map_err(|e| e.to_string())?;
@@ -106,7 +115,9 @@ pub fn install(exe: &str, menu_text: &str, root: &str) -> Result<(), String> {
         let open_with = CURRENT_USER
             .create(format!(r"{root}\{ext}\OpenWithProgids"))
             .map_err(|e| e.to_string())?;
-        open_with.set_string(PROG_ID, "").map_err(|e| e.to_string())?;
+        open_with
+            .set_string(PROG_ID, "")
+            .map_err(|e| e.to_string())?;
     }
 
     Ok(())
@@ -268,14 +279,20 @@ mod tests {
         assert_eq!(app.get_string("FriendlyAppName").unwrap(), APP_NAME);
 
         let app_cmd = CURRENT_USER
-            .open(format!(r"{}\Applications\{APP_NAME}.exe\shell\open\command", t.root))
+            .open(format!(
+                r"{}\Applications\{APP_NAME}.exe\shell\open\command",
+                t.root
+            ))
             .expect("applications command");
         assert_eq!(app_cmd.get_string("").unwrap(), build_command(&t.exe));
 
         // SupportedTypes advertises the extensions.
         for ext in EXTENSIONS {
             let supported = CURRENT_USER
-                .open(format!(r"{}\Applications\{APP_NAME}.exe\SupportedTypes", t.root))
+                .open(format!(
+                    r"{}\Applications\{APP_NAME}.exe\SupportedTypes",
+                    t.root
+                ))
                 .expect("supported types");
             assert!(supported.get_string(ext).is_ok(), "{ext} missing");
         }
@@ -290,7 +307,10 @@ mod tests {
                 .expect("values")
                 .map(|(name, _)| name)
                 .collect();
-            assert!(names.contains(&PROG_ID.to_string()), "{ext} missing progid: {names:?}");
+            assert!(
+                names.contains(&PROG_ID.to_string()),
+                "{ext} missing progid: {names:?}"
+            );
         }
     }
 
@@ -322,7 +342,10 @@ mod tests {
             .expect("values")
             .map(|(name, _)| name)
             .collect();
-        assert!(!names.contains(&PROG_ID.to_string()), "our progid must be gone");
+        assert!(
+            !names.contains(&PROG_ID.to_string()),
+            "our progid must be gone"
+        );
         assert!(
             names.contains(&"SomeOther.App".to_string()),
             "other app must stay, got {names:?}"

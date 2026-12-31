@@ -13,6 +13,7 @@ tauri/gen/
 shared/Cargo.lock
 
 # editor and OS noise
+.playwright-mcp/
 .vs/
 *.user
 TestResults/

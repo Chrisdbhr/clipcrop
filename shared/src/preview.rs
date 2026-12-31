@@ -52,10 +52,7 @@ pub fn build_args(
     }
 
     args.extend(["-c:v", "copy"].iter().map(|s| s.to_string()));
-    if streams
-        .iter()
-        .all(|s| s.codec.eq_ignore_ascii_case("aac"))
-    {
+    if streams.iter().all(|s| s.codec.eq_ignore_ascii_case("aac")) {
         args.extend(["-c:a", "copy"].iter().map(|s| s.to_string()));
     } else {
         args.extend(
@@ -65,11 +62,7 @@ pub fn build_args(
         );
     }
 
-    args.extend(
-        ["-movflags", "+faststart"]
-            .iter()
-            .map(|s| s.to_string()),
-    );
+    args.extend(["-movflags", "+faststart"].iter().map(|s| s.to_string()));
     args.push(destination.to_string_lossy().into_owned());
     args
 }
@@ -84,9 +77,7 @@ pub fn remux(
 ) -> Result<(), String> {
     let args = build_args(source, streams, primary, destination);
     let mut cmd = std::process::Command::new(&tools.ffmpeg);
-    cmd.args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    cmd.args(&args).stdout(Stdio::null()).stderr(Stdio::piped());
 
     let output = job::spawn(&mut cmd)
         .map_err(|e| format!("could not run ffmpeg: {e}"))?

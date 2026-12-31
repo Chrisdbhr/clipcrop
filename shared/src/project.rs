@@ -25,8 +25,7 @@ pub fn path_for(source: &Path) -> PathBuf {
 pub fn save(source: &Path, json: &str) -> Result<PathBuf, String> {
     let path = path_for(source);
     let part = part_path(&path);
-    std::fs::write(&part, json)
-        .map_err(|e| format!("could not write {}: {e}", part.display()))?;
+    std::fs::write(&part, json).map_err(|e| format!("could not write {}: {e}", part.display()))?;
     std::fs::rename(&part, &path)
         .map_err(|e| format!("could not replace {}: {e}", path.display()))?;
     Ok(path)
