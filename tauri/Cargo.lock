@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "clipcrop-tauri"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "clipcrop-core",
  "log",
