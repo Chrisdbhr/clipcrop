@@ -59,6 +59,14 @@
       </div>
       <div id="subtitlePreview" hidden></div>
       <div id="hint">Abra um vídeo para começar</div>
+      <!-- Opening a file from Explorer starts with an argument and no visible window for a while;
+           the spinner and the bar are the only sign anything is happening. -->
+      <div id="opening" hidden>
+        <div class="spinner"></div>
+        <div id="openingPhase">Lendo o vídeo…</div>
+        <div id="openingName"></div>
+        <div id="openingBar"><div id="openingFill"></div></div>
+      </div>
     </div>
 
     <div id="timeline" hidden>

@@ -158,6 +158,10 @@ const ui = {
   progressWrap: el('progressWrap'),
   progress: el('progress'),
   hint: el('hint'),
+  opening: el('opening'),
+  openingPhase: el('openingPhase'),
+  openingName: el('openingName'),
+  openingFill: el('openingFill'),
 };
 
 // ------------------------------------------------------------------ geometry (mirrors crop_math)
@@ -1256,7 +1260,7 @@ function renderAll() {
   ui.cancel.hidden = !state.busy;
   ui.play.textContent = state.playing ? '⏹ Parar' : '▶ Play';
   ui.play.classList.toggle('active', state.playing);
-  ui.hint.hidden = has;
+  ui.hint.hidden = has || !ui.opening.hidden;
 }
 
 // ------------------------------------------------------------------ caption preview
@@ -1497,10 +1501,55 @@ async function restoreProject(media) {
 
 // ------------------------------------------------------------------ open
 
+/** Last path segment, which is all of a long path that fits under the spinner. */
+function baseName(path) {
+  return String(path).split(/[\\/]/).pop();
+}
+
+function setOpeningPhase(text) {
+  ui.openingPhase.textContent = text;
+}
+
+/** Switches the bar between a sliding fill and a real fraction. */
+function openingDeterminate(on) {
+  ui.openingFill.classList.toggle('indeterminate', !on);
+  if (!on) ui.openingFill.style.width = '';
+}
+
+/** Shown from the click until the first frame decodes; also covers `--uitest` opens. */
+function showOpening(path) {
+  ui.opening.hidden = false;
+  ui.hint.hidden = true;
+  ui.openingName.textContent = baseName(path);
+  ui.openingName.title = String(path);
+  setOpeningPhase('Lendo o vídeo…');
+  openingDeterminate(false);
+}
+
+/**
+ * The player's `buffered` range is the only honest progress available before the first frame:
+ * ffprobe and the remux report nothing while they run, so those phases keep the sliding fill.
+ */
+function updateOpeningProgress() {
+  if (ui.opening.hidden) return;
+  const duration = video.duration;
+  if (!Number.isFinite(duration) || duration <= 0 || video.buffered.length === 0) return;
+  const end = video.buffered.end(video.buffered.length - 1);
+  const percent = Math.min(100, Math.max(0, (end / duration) * 100));
+  openingDeterminate(true);
+  ui.openingFill.style.width = `${percent.toFixed(1)}%`;
+}
+
+function hideOpening() {
+  ui.opening.hidden = true;
+  openingDeterminate(false);
+}
+
 async function openPath(path) {
   if (!path) return;
   stopPlayback();
   setStatus('Lendo o vídeo…');
+  showOpening(path);
   const started = performance.now();
   const mark = (label) => logFrontend('info', `open: ${label} ${Math.round(performance.now() - started)}ms`);
 
@@ -1508,7 +1557,10 @@ async function openPath(path) {
   // come back untouched, so this costs one command round-trip.
   let previewPath = path;
   const ext = path.split('.').pop().toLowerCase();
-  if (['mkv', 'avi', 'ts'].includes(ext)) setStatus('Preparando prévia…');
+  if (['mkv', 'avi', 'ts'].includes(ext)) {
+    setStatus('Preparando prévia…');
+    setOpeningPhase('Preparando a prévia…');
+  }
   try {
     const prepared = await invoke('prepare_preview', { path });
     previewPath = prepared.path;
@@ -1523,6 +1575,8 @@ async function openPath(path) {
   // blank stage and a picture.
   setPreviewSource(tauri.core.convertFileSrc(previewPath));
   mark('src set');
+  setOpeningPhase('Abrindo o primeiro frame…');
+  setStatus('Abrindo o primeiro frame…');
 
   // If the first frame takes a while, ffmpeg grabs a still so the stage is not blank.
   clearTimeout(state.posterTimer);
@@ -1534,6 +1588,7 @@ async function openPath(path) {
       if (video.readyState < 2) {
         video.poster = tauri.core.convertFileSrc(still);
         mark('poster');
+        setOpeningPhase('Lendo o primeiro frame…');
       }
     } catch (err) {
       logFrontend('warn', `poster failed: ${err}`);
@@ -1588,17 +1643,20 @@ async function openPath(path) {
       clearTimeout(state.posterTimer);
       video.poster = '';
       mark('first frame');
+      hideOpening();
     } else {
       video.addEventListener('loadeddata', () => {
         clearTimeout(state.posterTimer);
         video.poster = '';
         mark('first frame');
+        hideOpening();
       }, { once: true });
     }
     await startPlayback(state.trimIn, false);
   } catch (err) {
     video.removeAttribute('src');
     video.load();
+    hideOpening();
     setStatus(`Não foi possível abrir: ${err}`, true);
     logFrontend('error', `open failed for ${path}: ${err}`);
     console.error(err);
@@ -2937,6 +2995,10 @@ async function wire() {
   });
   video.addEventListener('loadedmetadata', renderAll);
   video.addEventListener('loadeddata', () => { drawOverlayPreview(); syncBlurVideo(true); });
+  // Opening progress: the player knows how much it has read; nothing else before the first frame does.
+  video.addEventListener('progress', updateOpeningProgress);
+  video.addEventListener('loadedmetadata', updateOpeningProgress);
+  video.addEventListener('durationchange', updateOpeningProgress);
   videoBlur.addEventListener('loadedmetadata', () => syncBlurVideo(true));
   videoBlur.addEventListener('canplay', () => syncBlurVideo(true));
 
@@ -4224,10 +4286,20 @@ async function runSelfTest(clip) {
       await report('info whisper not configured, skipping transcription');
     }
 
-    // Opening a clip starts playback by itself.
+    // Opening a clip starts playback by itself. The opening overlay has to show the instant an
+    // open starts, and be gone once the first frame is decoded.
     stopPlayback();
-    await openPath(clip);
+    const pendingOpen = openPath(clip);
+    await check('opening indicator appears while the file opens',
+      !ui.opening.hidden && ui.openingPhase.textContent.length > 0
+        && ui.openingName.textContent.length > 0,
+      `hidden=${ui.opening.hidden} phase=${ui.openingPhase.textContent} `
+        + `name=${ui.openingName.textContent}`);
+    await pendingOpen;
     await new Promise((r) => setTimeout(r, 400));
+    await check('opening indicator clears after the first frame',
+      ui.opening.hidden === true,
+      `hidden=${ui.opening.hidden}`);
     await check('opening a clip starts playback',
       state.playing && !video.paused,
       `playing=${state.playing} paused=${video.paused} t=${video.currentTime.toFixed(2)}`);

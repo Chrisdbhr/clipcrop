@@ -70,6 +70,8 @@ The gear button at the right end of the toolbar opens the settings: the Windows 
 
 The stage starts loading the file before ffprobe finishes, so the first frame does not wait for the metadata. If the first frame takes more than 0.7 s, ffmpeg grabs a still and shows it while the video opens.
 
+While that runs, the stage shows the file name, the current phase (reading the container, preparing an MKV/AVI/TS preview, opening the first frame) and a progress bar. Until the player reports bytes read, the bar slides; after that it shows the fraction it actually has. The indicator clears with the first decoded frame.
+
 MKV, AVI and TS are remuxed once to a cached faststart MP4 in `%TEMP%\clipcrop-preview` — WebView2 cannot stream those containers reliably. MP4, MOV and WebM play directly: the asset protocol answers range requests, so a 286 MB file reached its first frame in about 120 ms on the test machine. The log records `open: src set / probe / metadata / first frame` for every open.
 
 ## Project
