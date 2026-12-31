@@ -629,9 +629,18 @@ input::-webkit-inner-spin-button { opacity: 1; }
   align-items: baseline;
   min-height: 26px;
 }
-#statusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The status message is the one that matters, so it never shrinks; the shortcut hint — long by
+   nature — takes whatever is left and ellipsizes instead of pushing the message out of view. */
+#statusText { flex: 0 0 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #statusText.error { color: var(--danger); }
-#hintKeys { font-size: 12px; }
+#hintKeys {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
 
 /* --------------------------------------------------------------- settings */
 /* A centred dialog: a popover inside the toolbar was clipped by its own
