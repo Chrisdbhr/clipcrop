@@ -86,7 +86,7 @@ Everything the app does — ffmpeg argv, export result, each transcription, proj
 
 ## Output
 
-The MP4 uses H.264 High profile in yuv420p with faststart. Every audio track is kept: the probe lists them all and each one is mapped, re-encoded to AAC-LC when the source codec is not safe inside MP4 (AC3, DTS, Opus, Vorbis). Language tags survive. A three track file comes out with three tracks.
+The MP4 uses H.264 High profile in yuv420p with faststart. Every audio track is kept: the probe lists them all and each one is mapped, re-encoded to AAC-LC. Language tags survive. A three track file comes out with three tracks.
 
 The longest side of the output is capped at **1920 px** (`MAX_OUTPUT_SIDE` in `crop_math.rs`): a 2160×2160 crop of a 4K recording comes out at 1920×1920, and a full 4K frame at 1920×1080. The aspect is kept and the size stays even. Smaller crops are never upscaled; the summary chip's tooltip says when the export is smaller than the crop.
 
@@ -96,9 +96,11 @@ The progress bar counts the whole selection, so four short areas read as one job
 
 When the source has more than one track, **Áudio** picks which one comes out first: players and social networks take the first track as the default, so that is the one they will play. The chosen track is also flagged `default` in the container, and the preview remuxes the file on the fly so the same track is what you hear while editing.
 
-There is no "copy audio" switch. Audio is stream-copied whenever every track is already AAC — lossless and instant — and re-encoded to AAC-LC only when the source codec would not play inside MP4.
+Every clip is normalized on save. Before encoding, one audio-only pass measures the selection's integrated loudness and the whole clip gets that single fixed gain to bring it to **-14 LUFS**, the programme level YouTube, TikTok and Reels expect. A static peak limiter holds the loudest moments near -2 dBTP, leaving room for the AAC encoder's overshoot. The gain is constant from first sample to last: no compressor, no dynamic normalizer, so the volume never rises or falls mid-clip. A quiet source — a game recorded low, a phone capture — comes out audible. Silence stays silent. The same gain goes to every track.
 
-Several areas are joined with one `filter_complex`: each segment is trimmed, cropped and fitted to the first area's size (scaled, then padded if the aspect differs, never stretched), and the audio tracks are concatenated per track. One area keeps the simple `-ss`/`-to` path, which is faster and can stream-copy AAC audio.
+Audio is always re-encoded to AAC-LC: a stream copy would skip the gain.
+
+Several areas are joined with one `filter_complex`: each segment is trimmed, cropped and fitted to the first area's size (scaled, then padded if the aspect differs, never stretched), and the audio tracks are concatenated per track and normalized together. One area keeps the simple `-ss`/`-t` path.
 
 ## Releases
 

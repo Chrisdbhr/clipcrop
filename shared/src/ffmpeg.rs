@@ -349,6 +349,12 @@ fn run_capture(exe: &Path, args: &[&str]) -> Result<(bool, String, String), Stri
     run_capture_owned(exe, args.iter().map(|s| s.to_string()).collect())
 }
 
+/// Runs ffmpeg to completion and returns its stderr, where measurement filters print their JSON.
+pub fn capture_stderr(exe: &Path, args: &[String]) -> Result<String, String> {
+    let (ok, _stdout, stderr) = run_capture_owned(exe, args.to_vec())?;
+    if ok { Ok(stderr) } else { Err(stderr) }
+}
+
 fn run_capture_owned(exe: &Path, args: Vec<String>) -> Result<(bool, String, String), String> {
     let mut cmd = Command::new(exe);
     cmd.args(&args)

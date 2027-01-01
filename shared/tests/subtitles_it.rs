@@ -1,4 +1,4 @@
-//! End-to-end subtitle checks: a soft track inside the MP4, and burned captions in the TikTok band.
+﻿//! End-to-end subtitle checks: a soft track inside the MP4, and burned captions in the TikTok band.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -182,6 +182,7 @@ fn base_request(source: &Path, size: SizeI) -> ExportRequest {
         segments: Vec::new(),
         background: Default::default(),
         overlay: None,
+        audio_gain_db: 0.0,
     }
 }
 

@@ -726,7 +726,7 @@ pub fn start_export(
     // The output size comes from the first area; every other one is fitted to it.
     let output_crop = segments.first().map(|s| s.crop).unwrap_or(payload.crop);
 
-    let request = ExportRequest {
+    let mut request = ExportRequest {
         source: payload.source.clone(),
         start_seconds: payload.start_seconds,
         end_seconds: payload.end_seconds,
@@ -754,6 +754,7 @@ pub fn start_export(
             _ => export_job::BackgroundMode::Black,
         },
         overlay: payload.overlay,
+        audio_gain_db: 0.0,
     };
 
     log::info!(
@@ -790,6 +791,15 @@ pub fn start_export(
                 }
             })
         };
+
+        // Constant gain from the selection's loudness: one audio-only pass, then the whole clip is
+        // raised (or lowered) by that fixed amount. Never rides the level mid-clip.
+        request.audio_gain_db = export_job::measure_gain_db(&tools.ffmpeg, &request);
+        log::info!(
+            "audio loudness: gain {:+.2} dB -> target {:.1} LUFS",
+            request.audio_gain_db,
+            export_job::TARGET_LUFS
+        );
 
         let mut last_percent = 0.0f32;
         let run = |request: &ExportRequest| {

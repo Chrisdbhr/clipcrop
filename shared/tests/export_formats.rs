@@ -1,4 +1,4 @@
-//! End-to-end checks for the two output formats: MP4 (every audio track kept) and GIF.
+﻿//! End-to-end checks for the two output formats: MP4 (every audio track kept) and GIF.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -145,6 +145,7 @@ fn mp4_export_keeps_every_audio_track_and_language() {
         segments: Vec::new(),
         background: Default::default(),
         overlay: None,
+        audio_gain_db: 0.0,
     };
 
     let out = export(&tools, &request);
@@ -242,6 +243,7 @@ fn mp4_export_reencodes_non_aac_audio_instead_of_failing() {
         segments: Vec::new(),
         background: Default::default(),
         overlay: None,
+        audio_gain_db: 0.0,
     };
 
     let out = export(&tools, &request);
@@ -283,6 +285,7 @@ fn gif_export_is_a_valid_animation_without_audio() {
         segments: Vec::new(),
         background: Default::default(),
         overlay: None,
+        audio_gain_db: 0.0,
     };
 
     let out = export(&tools, &request);
@@ -347,6 +350,7 @@ fn gif_export_never_upscales_a_small_crop() {
         segments: Vec::new(),
         background: Default::default(),
         overlay: None,
+        audio_gain_db: 0.0,
     };
 
     let out = export(&tools, &request);

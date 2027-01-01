@@ -159,7 +159,7 @@ pub fn selftest(clip: Option<String>) -> i32 {
                     std::env::temp_dir().join(format!("clipcrop-selftest-{}", std::process::id()));
                 let _ = std::fs::create_dir_all(&dir);
                 let crop = cm::full_frame(info.display_size());
-                let request = ExportRequest {
+                let mut request = ExportRequest {
                     source: path.clone(),
                     start_seconds: 0.0,
                     end_seconds: info.duration.min(1.0),
@@ -179,7 +179,14 @@ pub fn selftest(clip: Option<String>) -> i32 {
                     segments: Vec::new(),
                     background: Default::default(),
                     overlay: None,
+                    audio_gain_db: 0.0,
                 };
+                request.audio_gain_db = export_job::measure_gain_db(&tools.ffmpeg, &request);
+                println!(
+                    "audio: gain {:+.2} dB -> target {:.1} LUFS",
+                    request.audio_gain_db,
+                    export_job::TARGET_LUFS
+                );
                 let out = dir.join("selftest_clip.mp4");
                 let args = export_job::build_args(&request, &out.to_string_lossy());
                 let cancel = Arc::new(AtomicBool::new(false));

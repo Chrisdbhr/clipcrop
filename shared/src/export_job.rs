@@ -67,6 +67,18 @@ pub const GIF_FPS: u32 = 15;
 /// Default GIF width cap. GIFs are huge; this keeps a 10 s clip in the low megabytes.
 pub const GIF_MAX_WIDTH: i32 = 480;
 
+/// Loudness every exported clip is brought to, in LUFS — the programme level YouTube, TikTok and
+/// Reels expect. A quiet source (a phone recording, a game clip) gets raised to it.
+pub const TARGET_LUFS: f64 = -14.0;
+/// Linear ceiling for the peak limiter. 0.70 is about -3.1 dBFS: the AAC encoder overshoots the
+/// sample peak by roughly 1.2 dB on real clips, which lands the output near -2 dBTP.
+pub const LIMITER_CEILING: f64 = 0.70;
+/// Gain bounds, so a broken measurement cannot produce a monstrous or inaudible track.
+const MAX_GAIN_DB: f64 = 30.0;
+const MIN_GAIN_DB: f64 = -30.0;
+/// Anything this quiet is treated as silence: no gain, so a silent track stays silent.
+const SILENCE_LUFS: f64 = -70.0;
+
 /// One piece of a multi-area export: a time range plus the rectangle to keep from it.
 ///
 /// Several segments are concatenated, in the order given, into a single output. Each one may carry
@@ -135,6 +147,10 @@ pub struct ExportRequest {
     /// Region copied over the composition, shared by every area.
     #[serde(default)]
     pub overlay: Option<OverlaySpec>,
+    /// Constant gain in dB, measured from the selection's loudness (see [`measure_gain_db`]).
+    /// The same gain is applied to the whole clip: no compressor, no riding the level.
+    #[serde(default)]
+    pub audio_gain_db: f64,
 }
 
 impl ExportRequest {
@@ -145,18 +161,6 @@ impl ExportRequest {
 
     pub fn has_audio(&self) -> bool {
         !self.audio_streams.is_empty()
-    }
-
-    /// True when every track is already AAC, so a stream copy is safe and lossless.
-    ///
-    /// There is no user switch for this: copying is always better when the codec is portable, and
-    /// re-encoding is only there to keep the file playable everywhere.
-    pub fn can_copy_audio(&self) -> bool {
-        !self.audio_streams.is_empty()
-            && self
-                .audio_streams
-                .iter()
-                .all(|s| s.codec.eq_ignore_ascii_case("aac"))
     }
 }
 
@@ -174,6 +178,131 @@ fn num(v: f64) -> String {
     let s = format!("{v:.3}");
     let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
     if s.is_empty() { "0".into() } else { s }
+}
+
+/// Turns a measured integrated loudness into the constant gain that hits [`TARGET_LUFS`].
+///
+/// Silence (or a failed measurement) yields no gain: a silent track stays silent instead of
+/// getting its noise floor lifted. The result is clamped so a bogus measurement cannot blast or
+/// mute the output.
+pub fn gain_for_loudness(measured_lufs: Option<f64>) -> f64 {
+    let Some(lufs) = measured_lufs else {
+        return 0.0;
+    };
+    if !lufs.is_finite() || lufs <= SILENCE_LUFS {
+        return 0.0;
+    }
+    (TARGET_LUFS - lufs).clamp(MIN_GAIN_DB, MAX_GAIN_DB)
+}
+
+/// Reads one numeric field out of `loudnorm`'s JSON report (`input_i`, `input_tp`, ...).
+pub fn parse_loudnorm_field(report: &str, key: &str) -> Option<f64> {
+    let marker = format!("\"{key}\"");
+    let start = report.find(&marker)?;
+    let rest = report[start + marker.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
+        .collect();
+    digits.parse::<f64>().ok()
+}
+
+/// Reads `input_i` (integrated loudness in LUFS) out of `loudnorm`'s JSON report.
+pub fn parse_loudnorm_input_i(report: &str) -> Option<f64> {
+    parse_loudnorm_field(report, "input_i")
+}
+
+/// ffmpeg argv that measures the selection's integrated loudness on the primary audio track.
+///
+/// Audio only: no video is decoded. Segments are joined in the graph first, so the measurement
+/// covers exactly the audio the export will contain.
+pub fn loudness_args(r: &ExportRequest) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-nostdin".into()];
+    let track = ordered_audio(r).first().map(|s| s.index).unwrap_or(0);
+    let measure = "loudnorm=I=-14:TP=-2:LRA=11:print_format=json";
+
+    if r.segments.len() > 1 {
+        let offset = r
+            .segments
+            .iter()
+            .map(|s| s.start_seconds)
+            .fold(f64::INFINITY, f64::min);
+        let offset = if offset.is_finite() { offset } else { 0.0 };
+        if offset > 0.0 {
+            args.push("-ss".into());
+            args.push(num(offset));
+        }
+        args.push("-i".into());
+        args.push(r.source.clone());
+
+        let n = r.segments.len();
+        let mut chains: Vec<String> = Vec::new();
+        let split_outs: String = (0..n).map(|i| format!("[m{i}s]")).collect();
+        chains.push(format!("[0:a:{track}]asplit={n}{split_outs}"));
+        for (i, segment) in r.segments.iter().enumerate() {
+            chains.push(format!(
+                "[m{i}s]atrim=start={}:end={},asetpts=PTS-STARTPTS[m{i}i]",
+                num(segment.start_seconds - offset),
+                num(segment.end_seconds - offset)
+            ));
+        }
+        let ins: String = (0..n).map(|i| format!("[m{i}i]")).collect();
+        chains.push(format!("{ins}concat=n={n}:v=0:a=1,{measure}[loud]"));
+        args.push("-filter_complex".into());
+        args.push(chains.join(";"));
+        args.push("-map".into());
+        args.push("[loud]".into());
+        args.push("-f".into());
+        args.push("null".into());
+        args.push("-".into());
+        return args;
+    }
+
+    let seek = r.start_seconds.max(0.0);
+    args.push("-ss".into());
+    args.push(num(seek));
+    args.push("-t".into());
+    args.push(num((r.end_seconds - seek).max(0.0)));
+    args.push("-i".into());
+    args.push(r.source.clone());
+    args.push("-vn".into());
+    args.push("-map".into());
+    args.push(format!("0:a:{track}"));
+    args.push("-af".into());
+    args.push(measure.into());
+    args.push("-f".into());
+    args.push("null".into());
+    args.push("-".into());
+    args
+}
+
+/// Measures the selection and returns the constant gain (dB) that brings it to [`TARGET_LUFS`].
+///
+/// One audio-only pass over the selection. Any failure yields 0 dB, so a broken measurement
+/// exports the clip at its original level instead of failing the export.
+pub fn measure_gain_db(ffmpeg: &Path, r: &ExportRequest) -> f64 {
+    if !r.has_audio() || r.format == OutputFormat::Gif {
+        return 0.0;
+    }
+    let args = loudness_args(r);
+    match super::ffmpeg::capture_stderr(ffmpeg, &args) {
+        Ok(report) => gain_for_loudness(parse_loudnorm_input_i(&report)),
+        Err(_) => 0.0,
+    }
+}
+
+/// Audio filter for an export: one fixed gain for the whole clip, plus a peak limiter.
+///
+/// Nothing here rides the level — no compressor, no dynamic normalizer — so the volume cannot
+/// swell or dip mid-clip. The limiter is static and only catches the peaks above its ceiling.
+pub fn audio_level_filter(gain_db: f64) -> String {
+    format!(
+        "volume={}dB,alimiter=limit={}:level=false",
+        num(gain_db),
+        num(LIMITER_CEILING)
+    )
 }
 
 /// Escapes a path for use inside an ffmpeg filter argument.
@@ -723,7 +852,10 @@ fn concat_graph(r: &ExportRequest, format: OutputFormat) -> (String, Vec<String>
             }
 
             let ins: String = (0..n).map(|i| format!("[a{track}i{i}]")).collect();
-            chains.push(format!("{ins}concat=n={n}:v=0:a=1[a{track}out]"));
+            chains.push(format!(
+                "{ins}concat=n={n}:v=0:a=1,{}[a{track}out]",
+                audio_level_filter(r.audio_gain_db)
+            ));
             maps.push(format!("[a{track}out]"));
         }
     }
@@ -916,10 +1048,12 @@ fn build_mp4_args(r: &ExportRequest, destination: &str) -> Vec<String> {
 
     push_video_codec(&mut args, r.force_x264);
 
-    if r.can_copy_audio() {
-        args.extend(["-c:a", "copy"].iter().map(|s| s.to_string()));
-    } else {
-        // AAC-LC is the only audio codec every player accepts inside MP4.
+    if r.has_audio() {
+        // Applied to every mapped track. Constant gain, so the level never moves mid-clip.
+        args.push("-af".into());
+        args.push(audio_level_filter(r.audio_gain_db));
+        // AAC-LC is the only audio codec every player accepts inside MP4. Always re-encoded:
+        // a stream copy would skip the loudness gain.
         for (out_index, stream) in ordered.iter().enumerate() {
             args.push(format!("-c:a:{out_index}"));
             args.push("aac".into());
@@ -1042,6 +1176,7 @@ mod tests {
             segments: Vec::new(),
             background: BackgroundMode::Black,
             overlay: None,
+            audio_gain_db: 0.0,
         }
     }
 
@@ -1281,15 +1416,109 @@ mod tests {
     }
 
     #[test]
-    fn copy_audio_only_when_every_track_is_aac() {
+    fn aac_audio_is_reencoded_so_the_gain_applies() {
         let mut r = request();
         r.audio_streams = vec![audio(0, "aac", 2), audio(1, "aac", 2)];
-        assert!(r.can_copy_audio());
-        assert!(build_args(&r, "out.mp4").join(" ").contains("-c:a copy"));
+        r.audio_gain_db = 7.8;
+        let line = build_args(&r, "out.mp4").join(" ");
 
-        r.audio_streams = vec![audio(0, "aac", 2), audio(1, "ac3", 6)];
-        assert!(!r.can_copy_audio());
-        assert!(!build_args(&r, "out.mp4").join(" ").contains("-c:a copy"));
+        assert!(!line.contains("-c:a copy"));
+        assert!(line.contains("-c:a:0 aac -b:a:0 192k"));
+        assert!(line.contains("-c:a:1 aac -b:a:1 192k"));
+        assert!(line.contains("-af volume=7.8dB,alimiter=limit=0.7:level=false"));
+    }
+
+    #[test]
+    fn single_clip_audio_gets_one_constant_gain_filter() {
+        let mut r = request();
+        r.audio_gain_db = -3.2;
+        let args = build_args(&r, "out.mp4");
+        let af = args.iter().position(|a| a == "-af").expect("-af");
+        assert_eq!(args[af + 1], "volume=-3.2dB,alimiter=limit=0.7:level=false");
+        // No dynamic loudness filter: the level must not move inside the clip.
+        assert!(!args.join(" ").contains("loudnorm"));
+        assert!(!args.join(" ").contains("dynaudnorm"));
+    }
+
+    #[test]
+    fn concatenated_audio_gets_the_gain_after_the_concat() {
+        let mut r = two_segments();
+        r.audio_gain_db = 7.8;
+        let args = build_args(&r, "out.mp4");
+        let graph = graph_of(&args);
+
+        // Every track's concatenated audio carries the gain, and the concat comes first.
+        let expected = format!("concat=n=2:v=0:a=1,{}[a0out]", audio_level_filter(7.8));
+        assert!(graph.contains(&expected), "{graph}");
+        assert!(!graph.contains("asplit=2[a0s0][a0s1],volume"), "{graph}");
+    }
+
+    #[test]
+    fn gif_never_carries_the_audio_filter() {
+        let mut r = request();
+        r.format = OutputFormat::Gif;
+        r.audio_gain_db = 7.8;
+        let line = build_args(&r, "out.gif").join(" ");
+        assert!(!line.contains("volume="));
+        assert!(!line.contains("alimiter"));
+    }
+
+    #[test]
+    fn silent_source_has_no_audio_filter_either() {
+        let mut r = request();
+        r.audio_streams.clear();
+        r.audio_gain_db = 7.8;
+        let line = build_args(&r, "out.mp4").join(" ");
+        assert!(!line.contains("-af"));
+        assert!(!line.contains("volume="));
+    }
+
+    #[test]
+    fn loudness_parsing_reads_the_input_integrated_value() {
+        let report = "{\n\"input_i\" : \"-21.80\",\n\"input_tp\" : \"-4.42\",\n}";
+        assert_eq!(parse_loudnorm_input_i(report), Some(-21.8));
+        let silent = "{\"input_i\" : \"-inf\", \"input_tp\" : \"-inf\"}";
+        assert_eq!(parse_loudnorm_input_i(silent), None);
+        assert_eq!(parse_loudnorm_input_i("no json"), None);
+    }
+
+    #[test]
+    fn gain_targets_minus_fourteen_and_handles_silence() {
+        assert!((gain_for_loudness(Some(-21.8)) - 7.8).abs() < 1e-9);
+        assert_eq!(gain_for_loudness(Some(-9.0)), -5.0);
+        assert_eq!(gain_for_loudness(None), 0.0);
+        assert_eq!(gain_for_loudness(Some(-91.0)), 0.0);
+        // A bogus reading can never produce a monstrous gain.
+        assert_eq!(gain_for_loudness(Some(-60.0)), MAX_GAIN_DB);
+        assert_eq!(gain_for_loudness(Some(0.0)), TARGET_LUFS);
+    }
+
+    #[test]
+    fn loudness_probe_reads_only_the_selection_on_the_primary_track() {
+        let mut r = request();
+        r.primary_audio = Some(1);
+        r.audio_streams = vec![audio(0, "aac", 2), audio(1, "aac", 2)];
+        let args = loudness_args(&r);
+        let line = args.join(" ");
+
+        assert!(line.contains("-ss 2 -t 4"), "{line}");
+        assert!(line.contains("-map 0:a:1"), "{line}");
+        assert!(line.contains("loudnorm=I=-14:TP=-2:LRA=11:print_format=json"));
+        assert!(line.contains("-f null -"), "{line}");
+        assert!(!line.contains("-vf"), "{line}");
+    }
+
+    #[test]
+    fn loudness_probe_for_segments_uses_the_joined_audio() {
+        let r = two_segments();
+        let args = loudness_args(&r);
+        let graph = args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1].clone();
+        assert!(graph.contains("asplit=2[m0s][m1s]"), "{graph}");
+        assert!(graph.contains("concat=n=2:v=0:a=1,loudnorm="), "{graph}");
+        assert_eq!(
+            args[args.iter().position(|a| a == "-map").unwrap() + 1],
+            "[loud]"
+        );
     }
 
     #[test]
@@ -1583,7 +1812,10 @@ mod tests {
         assert!(graph.contains("crop=608:1080:900:0"), "{graph}");
         assert!(graph.contains("concat=n=2:v=1:a=0[vcat]"), "{graph}");
         assert!(graph.contains("asplit=2"), "{graph}");
-        assert!(graph.contains("concat=n=2:v=0:a=1[a0out]"), "{graph}");
+        assert!(
+            graph.contains("concat=n=2:v=0:a=1,volume=0dB,alimiter=limit=0.7:level=false[a0out]"),
+            "{graph}"
+        );
 
         assert!(line.contains("-map [vcat]"), "{line}");
         assert!(line.contains("-map [a0out]"), "{line}");

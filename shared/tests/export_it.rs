@@ -118,6 +118,7 @@ fn export(tools: &Tools, source: &Path, force_x264: bool, has_audio: bool) -> Pa
         segments: Vec::new(),
         background: Default::default(),
         overlay: None,
+        audio_gain_db: 0.0,
         force_x264,
     };
 
@@ -236,6 +237,7 @@ fn cancel_leaves_no_output_and_no_part_file() {
         segments: Vec::new(),
         background: Default::default(),
         overlay: None,
+        audio_gain_db: 0.0,
         force_x264: true,
     };
 
@@ -345,6 +347,7 @@ fn rotation_picks_the_quadrant_the_preview_shows() {
         segments: Vec::new(),
         background: Default::default(),
         overlay: None,
+        audio_gain_db: 0.0,
         force_x264: true,
     };
     let destination = export_job::next_free_destination(&rotated).expect("destination");
@@ -461,6 +464,7 @@ fn concatenated_areas_join_into_one_clip_with_the_primary_audio_first() {
         ],
         background: Default::default(),
         overlay: None,
+        audio_gain_db: 0.0,
         force_x264: true,
     };
     request.output_size = SizeI::new(320, 360);
@@ -573,6 +577,7 @@ fn odd_geometry_and_unicode_paths_still_export() {
         segments: Vec::new(),
         background: Default::default(),
         overlay: None,
+        audio_gain_db: 0.0,
         force_x264: true,
     };
 
@@ -664,6 +669,7 @@ fn composed_request(source: &Path) -> ExportRequest {
         segments: Vec::new(),
         background: BackgroundMode::Black,
         overlay: None,
+        audio_gain_db: 0.0,
         force_x264: true,
     }
 }
@@ -719,6 +725,212 @@ fn out_of_frame_canvas_is_black_and_the_overlay_lands_on_it() {
     assert_close(pixel(w, &buffer, 10, 600), (0, 0, 0), "bottom padding");
     // The copied facecam sits in the empty area, not under the picture.
     assert_close(pixel(w, &buffer, 120, 500), RED, "overlay copy");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// ffmpeg argv that prints `loudnorm` stats JSON for a finished file.
+fn loudness_report(ffmpeg: &Path, file: &Path, ss: Option<f64>, t: Option<f64>) -> String {
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-nostdin"]);
+    if let Some(ss) = ss {
+        cmd.arg("-ss").arg(format!("{ss:.3}"));
+    }
+    if let Some(t) = t {
+        cmd.arg("-t").arg(format!("{t:.3}"));
+    }
+    cmd.args([
+        "-i",
+        file.to_str().unwrap(),
+        "-vn",
+        "-af",
+        "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json",
+        "-f",
+        "null",
+        "-",
+    ]);
+    let out = cmd.output().expect("ffmpeg measured");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn measured(ffmpeg: &Path, file: &Path, ss: Option<f64>, t: Option<f64>) -> (f64, f64) {
+    let report = loudness_report(ffmpeg, file, ss, t);
+    let lufs = export_job::parse_loudnorm_field(&report, "input_i").expect("input_i");
+    let tp = export_job::parse_loudnorm_field(&report, "input_tp").expect("input_tp");
+    (lufs, tp)
+}
+
+/// 6 s clip whose audio is quiet: a -30 dBFS tone, like a phone recording of a game.
+fn quiet_clip(ffmpeg: &Path, dir: &Path) -> PathBuf {
+    let path = dir.join("quiet.mp4");
+    run(
+        ffmpeg,
+        &[
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x203040:s=320x180:r=30:d=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=6",
+            "-filter_complex",
+            "[1:a]volume=-8dB,aformat=channel_layouts=stereo[a]",
+            "-map",
+            "0:v",
+            "-map",
+            "[a]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "28",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            path.to_str().unwrap(),
+        ],
+    );
+    path
+}
+
+fn quiet_request(source: &Path) -> ExportRequest {
+    ExportRequest {
+        source: source.to_string_lossy().into_owned(),
+        start_seconds: 0.0,
+        end_seconds: 4.0,
+        crop: RectI::new(0, 0, 320, 180),
+        display_size: SizeI::new(320, 180),
+        output_size: SizeI::new(320, 180),
+        rotation: 0,
+        audio_streams: vec![test_audio()],
+        force_x264: true,
+        format: clipcrop_core::export_job::OutputFormat::Mp4,
+        gif_fps: clipcrop_core::export_job::GIF_FPS,
+        gif_max_width: clipcrop_core::export_job::GIF_MAX_WIDTH,
+        subtitle_mode: SubtitleMode::None,
+        subtitle_file: None,
+        subtitle_language: String::new(),
+        primary_audio: None,
+        segments: Vec::new(),
+        background: BackgroundMode::Black,
+        overlay: None,
+        audio_gain_db: 0.0,
+    }
+}
+
+#[test]
+fn quiet_clip_is_raised_to_minus_fourteen_lufs_and_stays_below_the_ceiling() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("loudness");
+    let source = quiet_clip(&tools.ffmpeg, &dir);
+
+    let (source_lufs, _) = measured(&tools.ffmpeg, &source, Some(0.0), Some(4.0));
+    assert!(
+        source_lufs < -25.0,
+        "fixture must be quiet, got {source_lufs}"
+    );
+
+    let mut request = quiet_request(&source);
+    request.audio_gain_db = export_job::measure_gain_db(&tools.ffmpeg, &request);
+    assert!(
+        request.audio_gain_db > 5.0,
+        "quiet source should need a real boost, got {} dB",
+        request.audio_gain_db
+    );
+
+    let out = run_request(&tools, &request);
+    let (lufs, tp) = measured(&tools.ffmpeg, &out, None, None);
+    assert!(
+        (-15.5..=-12.5).contains(&lufs),
+        "expected about -14 LUFS, got {lufs:.2} (gain {} dB)",
+        request.audio_gain_db
+    );
+    assert!(tp <= -1.0, "peak must stay below 0 dBTP, got {tp:.2} dBTP");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn gain_is_constant_so_the_level_never_moves_inside_the_clip() {
+    let Some(tools) = tools() else { return };
+    let dir = temp_dir("constant-gain");
+    let source = dir.join("two-levels.mp4");
+    run(
+        &tools.ffmpeg,
+        &[
+            "-y",
+            "-hide_banner",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x203040:s=320x180:r=30:d=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=2",
+            "-filter_complex",
+            "[1:a]volume=-8dB,aformat=channel_layouts=stereo[a0];\
+             [2:a]volume=2dB,aformat=channel_layouts=stereo[a1];\
+             [a0][a1]concat=n=2:v=0:a=1[a]",
+            "-map",
+            "0:v",
+            "-map",
+            "[a]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "28",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            source.to_str().unwrap(),
+        ],
+    );
+
+    let mut request = quiet_request(&source);
+    request.audio_gain_db = export_job::measure_gain_db(&tools.ffmpeg, &request);
+    let out = run_request(&tools, &request);
+
+    // Compare the loud/quiet gap before and after: a static gain keeps it, any compressor or
+    // dynamic normalizer would shrink it.
+    let (src_quiet, _) = measured(&tools.ffmpeg, &source, Some(0.3), Some(1.4));
+    let (src_loud, _) = measured(&tools.ffmpeg, &source, Some(2.3), Some(1.4));
+    let (out_quiet, _) = measured(&tools.ffmpeg, &out, Some(0.3), Some(1.4));
+    let (out_loud, _) = measured(&tools.ffmpeg, &out, Some(2.3), Some(1.4));
+
+    let src_gap = src_loud - src_quiet;
+    let out_gap = out_loud - out_quiet;
+    assert!(
+        (src_gap - out_gap).abs() < 0.7,
+        "the quiet and loud halves must keep the same gap: source {src_gap:.2} dB, output {out_gap:.2} dB \
+         (quiet {src_quiet:.2}->{out_quiet:.2}, loud {src_loud:.2}->{out_loud:.2})"
+    );
+    // And the whole clip did move toward the target (not left alone).
+    let (out_lufs, _) = measured(&tools.ffmpeg, &out, None, None);
+    assert!(
+        (-16.0..=-12.0).contains(&out_lufs),
+        "expected about -14 LUFS, got {out_lufs:.2}"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
